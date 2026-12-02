@@ -23,8 +23,50 @@ if (location.hash) history.replaceState(null, '', location.pathname + location.s
 
 const VIEWS = ['terminal', 'modbus', 'analysis', 'settings'];
 const RETRY_MS = [1000, 2000, 5000, 10000];
+const THEME_KEY = 'edt.theme';
 const narrow = matchMedia('(max-width: 760px)');
+const darkMedia = matchMedia('(prefers-color-scheme: dark)');
+let themePref = 'system'; // 'system' | 'light' | 'dark'
 let expiryTimer = 0;
+
+function readStoredTheme() {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === 'light' || v === 'dark' ? v : 'system';
+  } catch {
+    return 'system';
+  }
+}
+
+function effectiveDark() {
+  return themePref === 'dark' || (themePref === 'system' && darkMedia.matches);
+}
+
+function applyTheme(pref, persist = false) {
+  themePref = pref === 'light' || pref === 'dark' ? pref : 'system';
+  const root = document.documentElement;
+  if (themePref === 'system') root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme', themePref);
+  if (persist) {
+    try {
+      if (themePref === 'system') localStorage.removeItem(THEME_KEY);
+      else localStorage.setItem(THEME_KEY, themePref);
+    } catch { /* ignore storage quota/privacy errors */ }
+  }
+  const isDark = effectiveDark();
+  const moon = $('theme-ico-moon');
+  const sun = $('theme-ico-sun');
+  if (moon) moon.hidden = isDark;
+  if (sun) sun.hidden = !isDark;
+  const btn = $('btn-theme');
+  if (btn) {
+    const label = isDark ? '切换为浅色主题' : '切换为深色主题';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+  const sel = $('set-theme');
+  if (sel && sel.value !== themePref) sel.value = themePref;
+}
 
 function banner(text, tone = 'bad') {
   const b = $('banner');
@@ -115,6 +157,13 @@ function renderSync() {
 }
 
 function initShell() {
+  applyTheme(readStoredTheme(), false);
+  darkMedia.addEventListener('change', () => applyTheme(themePref, false));
+  const themeBtn = $('btn-theme');
+  if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(effectiveDark() ? 'light' : 'dark', true));
+  const themeSel = $('set-theme');
+  if (themeSel) themeSel.addEventListener('change', (e) => applyTheme(e.target.value, true));
+
   for (const v of VIEWS) $(`nav-${v}`).addEventListener('click', () => show(v, narrow.matches));
   on('view', (v) => show(v, true));
   $('btn-menu').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));

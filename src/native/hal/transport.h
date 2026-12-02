@@ -122,6 +122,16 @@ class Transport {
   virtual bool shutdown(int timeoutMs) = 0;
 };
 
+struct SerialReadTimeouts {
+  uint32_t intervalMs = 4;         // COMMTIMEOUTS.ReadIntervalTimeout
+  uint32_t totalMultiplierMs = 0;  // COMMTIMEOUTS.ReadTotalTimeoutMultiplier
+  uint32_t totalConstantMs = 45;   // COMMTIMEOUTS.ReadTotalTimeoutConstant
+};
+
+// Computes baud-rate-adapted Win32 read timeouts so bursts coalesce in the driver
+// without splitting the first byte, while empty reads still wake onTick() <= 50 ms.
+SerialReadTimeouts computeSerialReadTimeouts(const project::SerialSettings& settings);
+
 std::unique_ptr<Transport> makeSerialTransport(const project::SerialSettings& settings);
 std::unique_ptr<Transport> makeTcpClientTransport(const project::TcpClientSettings& settings);
 // SEGGER RTT Terminal (up/down channel 0). USB owns a local Commander session.

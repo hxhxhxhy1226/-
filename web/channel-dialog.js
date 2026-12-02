@@ -1,9 +1,10 @@
-// channel-dialog.js: 添加/编辑通道 (docs/API.md §4, §5). The form repeats the server's
-// checks so most mistakes are caught before any request; the server stays authoritative
-// and the field path of its 400 invalid_field is mapped back to the matching control.
-import { $, el, intField } from './util.js';
+// channel-dialog.js: 两步式添加/编辑通道 (docs/API.md §4, §5).
+// Step 1 selects from the 5 backend-supported channel types; Step 2 configures parameters.
+// Editing an existing channel or pre-filling a port jumps straight to Step 2.
+import { $, el, svgEl, intField } from './util.js';
 import { api, seg, errorText } from './api.js';
 import { S, emit, select, isLocked } from './state.js';
+import { TYPE_TEXT, TYPE_DESC, TYPE_ICON_SHAPES } from './labels.js';
 import { openDialog, closeDialog } from './dialogs.js';
 
 const TYPES = ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp'];
@@ -39,15 +40,60 @@ const isHost = (s) => isIp(s) || (s.length > 0 && s.length <= 253 && !s.endsWith
 let editing = null; // channel being edited; null while adding
 let saving = false;
 let dialogVersion = 0;
+let step = 1;
+const typeCards = new Map();
 
 const type = () => $('ch-type').value;
-const fieldGroup = () => type() === 'jlinkRtt' ? `rtt-${$('ch-rtt-mode').value}` : type();
+const fieldGroup = () => (type() === 'jlinkRtt' ? `rtt-${$('ch-rtt-mode').value}` : type());
+
+function syncTypeCards() {
+  const cur = type();
+  for (const [t, card] of typeCards) {
+    const active = t === cur;
+    card.classList.toggle('sel', active);
+    card.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function updateDialogTitle() {
+  const label = TYPE_TEXT[type()] || type();
+  $('chdlg-title').textContent = editing ? '编辑通道' : (step === 1 ? '添加通道' : `添加通道 · ${label}`);
+}
+
+function setStep(nextStep) {
+  step = nextStep;
+  const s1 = $('ch-step1');
+  const s2 = $('ch-step2');
+  const stepsBar = $('ch-steps');
+  const ind1 = $('ch-step-ind-1');
+  const ind2 = $('ch-step-ind-2');
+  const backBtn = $('ch-back');
+  const nextBtn = $('ch-next');
+  const saveBtn = $('ch-save');
+  if (s1) s1.hidden = step !== 1;
+  if (s2) s2.hidden = step !== 2;
+  if (stepsBar) stepsBar.hidden = !!editing;
+  if (ind1) {
+    ind1.classList.toggle('on', step === 1);
+    ind1.classList.toggle('done', step === 2);
+  }
+  if (ind2) ind2.classList.toggle('on', step === 2);
+  if (backBtn) backBtn.hidden = !!editing || step !== 2;
+  if (nextBtn) nextBtn.hidden = !!editing || step !== 1;
+  if (saveBtn) {
+    saveBtn.hidden = !editing && step !== 2;
+    saveBtn.textContent = editing ? '保存' : '确认添加';
+  }
+  updateDialogTitle();
+}
 
 function showType() {
   for (const t of TYPES) $(`fs-${t}`).hidden = t !== type();
   $('ch-rtt-usb').hidden = $('ch-rtt-mode').value !== 'usb';
   $('ch-rtt-bridge').hidden = $('ch-rtt-mode').value !== 'bridge';
   syncCustomInputs();
+  syncTypeCards();
+  updateDialogTitle();
 }
 
 function syncCustomInputs() {
@@ -156,6 +202,7 @@ function clearError() {
 }
 
 function showError(field, text, t) {
+  if (step !== 2) setStep(2);
   const box = $('ch-error');
   const key = field && field.startsWith('settings.') ? field.slice(9) : null;
   let id = key === 'mode' ? 'ch-rtt-mode' : key ? (FIELDS[t] || {})[key] : COMMON[field];
@@ -196,8 +243,48 @@ async function refreshPorts() {
   }
 }
 
+function advanceToStep2(focusField = 'ch-name') {
+  clearError();
+  setStep(2);
+  showType();
+  $(focusField).focus();
+  if (type() === 'serial') refreshPorts();
+}
+
+function selectTypeFromCard(t) {
+  $('ch-type').value = t;
+  showType();
+  clearError();
+}
+
+function buildTypeGrid() {
+  const grid = $('ch-type-grid');
+  if (!grid) return;
+  typeCards.clear();
+  const nodes = TYPES.map((t) => {
+    const card = el('button', {
+      type: 'button',
+      class: 'type-card',
+      dataset: { type: t },
+      'aria-pressed': 'false',
+      onclick: () => selectTypeFromCard(t),
+      ondblclick: () => { selectTypeFromCard(t); advanceToStep2(); },
+    },
+    el('span', { class: `tc-ico ch-type-ico ico-${t}` }, svgEl('0 0 24 24', TYPE_ICON_SHAPES[t])),
+    el('b', { text: TYPE_TEXT[t] }),
+    el('p', { text: TYPE_DESC[t] }));
+    typeCards.set(t, card);
+    return card;
+  });
+  grid.replaceChildren(...nodes);
+}
+
 async function submit(e) {
   e.preventDefault(); // never a native form submission (CSP form-action 'none')
+  if (!editing && step === 1) {
+    advanceToStep2();
+    return;
+  }
   if (saving) return;
   clearError();
   const t = type();
@@ -226,19 +313,26 @@ async function submit(e) {
 export function openChannelDialog(opts = {}) {
   dialogVersion++;
   editing = opts.channel || null;
-  $('chdlg-title').textContent = editing ? '编辑通道' : '添加通道';
   fill(editing, opts);
   showType();
   clearError();
+  const directConfig = !!(editing || opts.type || opts.portName || !$('ch-step1'));
+  setStep(directConfig ? 2 : 1);
   openDialog($('dlg-channel'));
-  const initial = opts.portName ? 'ch-baud' : 'ch-name';
-  $(initial).focus();
-  if (type() === 'serial') refreshPorts();
+  if (step === 1) {
+    const activeCard = typeCards.get(type());
+    if (activeCard) activeCard.focus();
+  } else {
+    const initial = opts.portName ? 'ch-baud' : 'ch-name';
+    $(initial).focus();
+    if (type() === 'serial') refreshPorts();
+  }
 }
 
 export function initChannelDialog() {
+  buildTypeGrid();
   $('form-channel').addEventListener('submit', submit);
-  $('ch-type').addEventListener('change', () => { showType(); clearError(); if (type() === 'serial') refreshPorts(); });
+  $('ch-type').addEventListener('change', () => { showType(); clearError(); if (step === 2 && type() === 'serial') refreshPorts(); });
   $('ch-rtt-mode').addEventListener('change', () => { showType(); clearError(); });
   for (const [selId, cfg] of Object.entries(CUSTOM_FIELDS)) {
     $(selId).addEventListener('change', () => {
@@ -249,4 +343,14 @@ export function initChannelDialog() {
   }
   $('ch-refresh-ports').addEventListener('click', refreshPorts);
   $('ch-cancel').addEventListener('click', () => closeDialog($('dlg-channel')));
+  if ($('ch-close')) $('ch-close').addEventListener('click', () => closeDialog($('dlg-channel')));
+  if ($('ch-next')) $('ch-next').addEventListener('click', () => advanceToStep2());
+  if ($('ch-back')) {
+    $('ch-back').addEventListener('click', () => {
+      clearError();
+      setStep(1);
+      const activeCard = typeCards.get(type());
+      if (activeCard) activeCard.focus();
+    });
+  }
 }

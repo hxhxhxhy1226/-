@@ -248,4 +248,44 @@ EDT_TEST(failed_opens_do_not_leak_handles) {
   CHECK(after <= before + 4);
 }
 
+EDT_TEST(read_timeouts_scale_with_baud_and_clamp_safely) {
+  auto make = [](uint32_t baud, int dataBits = 8,
+                 edt::project::Parity parity = edt::project::Parity::None,
+                 edt::project::StopBits stop = edt::project::StopBits::One) {
+    SerialSettings s;
+    s.portName = "COM3";
+    s.baudRate = baud;
+    s.dataBits = dataBits;
+    s.parity = parity;
+    s.stopBits = stop;
+    return edt::hal::computeSerialReadTimeouts(s);
+  };
+
+  // High baud rates clamp at lower bound 4 ms and never use Win32 MAXDWORD immediate-1B return.
+  for (uint32_t baud : {19200u, 115200u, 921600u, 1000000u, 2000000u}) {
+    const auto t = make(baud);
+    CHECK(t.intervalMs != MAXDWORD);
+    CHECK(t.totalMultiplierMs == 0);
+    CHECK(t.intervalMs == 4);
+    CHECK(t.totalConstantMs >= 40 && t.totalConstantMs <= 50);
+  }
+
+  // 9600 8N1 (10 bits): 10000/9600 * 3.5 = 3.65 ms -> ceil 4 ms.
+  CHECK_EQ(make(9600).intervalMs, uint32_t{4});
+  // 9600 8E1 (11 bits): 11000/9600 * 3.5 = 4.01 ms -> ceil 5 ms.
+  CHECK_EQ(make(9600, 8, edt::project::Parity::Even, edt::project::StopBits::One).intervalMs, uint32_t{5});
+  // 4800 8N1 (10 bits): 10000/4800 * 3.5 = 7.29 ms -> ceil 8 ms.
+  CHECK_EQ(make(4800).intervalMs, uint32_t{8});
+  // 2400 8N1 (10 bits): 10000/2400 * 3.5 = 14.58 ms -> ceil 15 ms.
+  CHECK_EQ(make(2400).intervalMs, uint32_t{15});
+  // 1200 8N1 (10 bits): 29.17 ms -> clamped at upper bound 20 ms (still > 2x char time at 1200 8E2).
+  const auto slow = make(1200);
+  CHECK_EQ(slow.intervalMs, uint32_t{20});
+  CHECK(slow.intervalMs < slow.totalConstantMs);
+  // Defensive extreme low / zero baud rate never overflows or exceeds upper clamp.
+  CHECK_EQ(make(300).intervalMs, uint32_t{20});
+  CHECK_EQ(make(0).intervalMs, uint32_t{20});
+  CHECK_EQ(make(0).totalMultiplierMs, uint32_t{0});
+}
+
 EDT_TEST_MAIN()

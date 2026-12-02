@@ -5,9 +5,11 @@
 //    which closes the handle itself if CreateFileW returns later.
 //  * Settings are never changed silently: a SetCommState failure or a read-back that
 //    differs gives unsupported_settings.
-//  * One reader thread runs overlapped ReadFile with COMMTIMEOUTS MAXDWORD/MAXDWORD/50,
-//    so a read returns at the latest 50 ms after it started. onTick() follows every
-//    empty read and comes at least every 50 ms while data flows.
+//  * One reader thread runs overlapped ReadFile with baud-rate-adapted COMMTIMEOUTS
+//    (ReadIntervalTimeout in [4, 20] ms, ReadTotalTimeoutMultiplier = 0,
+//    ReadTotalTimeoutConstant = 45 ms), so contiguous frames are not split after byte 0
+//    and reads still return within ~45 ms. onTick() follows every empty read and comes
+//    at least every 45 ms while data flows.
 //  * ClearCommError after every read: line errors go to onLineError(); a failing
 //    ClearCommError or a read error meaning the port is gone gives
 //    onStopped(false, device_lost). onStopped() is never started after requestStop().
@@ -52,8 +54,10 @@ using project::StopBits;
 constexpr DWORD kReadBufferBytes = 16 * 1024;
 constexpr DWORD kWriteChunkBytes = 4096;
 constexpr DWORD kDriverQueueBytes = 64 * 1024;
-constexpr DWORD kReadTimeoutMs = 50;  // ReadTotalTimeoutConstant
-constexpr int64_t kTickUs = 50'000;
+constexpr DWORD kReadTimeoutMs = 45;      // ReadTotalTimeoutConstant (keeps onTick <= 50 ms)
+constexpr DWORD kMinReadIntervalMs = 4;   // ReadIntervalTimeout lower clamp (covers USB polling jitter)
+constexpr DWORD kMaxReadIntervalMs = 20;  // ReadIntervalTimeout upper clamp (covers 1200 bps)
+constexpr int64_t kTickUs = 45'000;
 constexpr int kOpenPollMs = 20;
 constexpr DWORD kCancelWaitMs = 1000;  // how long a cancelled write may take to complete
 constexpr int kMaxAborts = 20;        // consecutive reads aborted by the driver
@@ -471,7 +475,8 @@ std::optional<Error> SerialTransport::configure(HANDLE h) {
       back.StopBits != dcb.StopBits || !flowMatches(back, s.flowControl))
     return makeError("unsupported_settings", "串口 " + port + " 未按要求应用参数（要求 " + settingsText(s) +
                                                   "，驱动实际为 " + dcbText(back) + "）");
-  COMMTIMEOUTS timeouts{MAXDWORD, MAXDWORD, kReadTimeoutMs, 0, 0};
+  const SerialReadTimeouts rt = computeSerialReadTimeouts(s);
+  COMMTIMEOUTS timeouts{rt.intervalMs, rt.totalMultiplierMs, rt.totalConstantMs, 0, 0};
   if (!SetCommTimeouts(h, &timeouts))
     return makeError("io_error", "设置串口 " + port + " 超时失败：" + sysText(GetLastError()));
   PurgeComm(h, PURGE_RXABORT | PURGE_RXCLEAR | PURGE_TXABORT | PURGE_TXCLEAR);
@@ -573,7 +578,7 @@ void SerialTransport::readLoop(const std::shared_ptr<SerialShared>& sh) {
       if (error == 0) {
         aborts = 0;
         tick(got == 0);
-        // An empty read normally takes the 50 ms read timeout; a driver that returns at
+        // An empty read normally takes the 45 ms read timeout; a driver that returns at
         // once would otherwise spin this loop (and flood onTick).
         if (got == 0 && nowUs() - readStart < 5'000) Sleep(10);
       } else {
@@ -772,6 +777,17 @@ void enumerateSerialComm(PortMap& out) {
 }
 
 }  // namespace
+
+SerialReadTimeouts computeSerialReadTimeouts(const project::SerialSettings& settings) {
+  const double bits = charBits(settings);
+  const double baud = static_cast<double>(std::max<uint32_t>(settings.baudRate, 1));
+  const double charTimeMs = bits * 1000.0 / baud;
+  const double rawIntervalMs = std::ceil(charTimeMs * 3.5);
+  const uint32_t intervalMs = static_cast<uint32_t>(
+      std::clamp(rawIntervalMs, static_cast<double>(kMinReadIntervalMs),
+                 static_cast<double>(kMaxReadIntervalMs)));
+  return SerialReadTimeouts{intervalMs, 0, kReadTimeoutMs};
+}
 
 std::unique_ptr<Transport> makeSerialTransport(const project::SerialSettings& settings) {
   return std::make_unique<SerialTransport>(settings);

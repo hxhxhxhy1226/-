@@ -96,8 +96,11 @@ async function showView(view) {
 async function addChannel(name, type, values) {
   if (await page.locator('#btn-menu').isVisible()) await page.locator('#btn-menu').click();
   await page.locator('#btn-add-channel').click();
+  await page.locator('#ch-step1').waitFor({ state: 'visible' });
+  await page.locator(`#ch-type-grid .type-card[data-type="${type}"]`).click();
+  await page.locator('#ch-next').click();
+  await page.locator('#ch-step2').waitFor({ state: 'visible' });
   await page.locator('#ch-name').fill(name);
-  await page.locator('#ch-type').selectOption(type);
   for (const [id, value] of Object.entries(values)) await page.locator(`#${id}`).fill(String(value));
   await page.locator('#ch-save').click();
   await page.locator('#dlg-channel').waitFor({ state: 'hidden' });
@@ -262,7 +265,18 @@ try {
     await waitBytes(rawClientBytes, bytes);
     rawClientPeer.write(Buffer.from([0, 255, 65, 13, 10]));
     await waitUntil(async () => (await runtimeOf(clientId)).counters.rxBytes === '5', 'TCP client RX missing');
-    return { sentUtf8Hex: bytes.toString('hex').toUpperCase(), addedNewlineBytes: 0, receivedHex: '00 FF 41 0D 0A' };
+    await sleep(30); // exceed 15 ms coalescing window before next frame
+    const splitCn = Buffer.from('中文分片测试', 'utf8');
+    await page.locator('#filter-channel').selectOption(clientId);
+    await page.locator('input[name="term-view"][value="text"]').check();
+    rawClientPeer.write(splitCn.subarray(0, 2)); // partial 3-byte UTF-8
+    await waitUntil(async () => (await runtimeOf(clientId)).counters.rxBytes === '7', 'TCP split part 1 missing');
+    rawClientPeer.write(splitCn.subarray(2));
+    await page.locator('#msglist .row.rx .bytes').filter({ hasText: '中文分片测试' }).waitFor();
+    assert.ok(!(await page.locator('#msglist .row.rx').last().innerText()).includes('\uFFFD'));
+    await page.locator('input[name="term-view"][value="auto"]').check();
+    await page.locator('#filter-channel').selectOption('');
+    return { sentUtf8Hex: bytes.toString('hex').toUpperCase(), addedNewlineBytes: 0, receivedHex: '00 FF 41 0D 0A', splitUtf8OnTcp: '中文分片测试' };
   });
 
   await step('refresh_does_not_reopen_or_resend_and_tcp_eof', async () => {
@@ -286,8 +300,12 @@ try {
     rttPeerServer.listen(0, '127.0.0.1'); await once(rttPeerServer, 'listening');
     rttPort = rttPeerServer.address().port;
     await page.locator('#btn-add-channel').click();
-    assert.equal(await page.locator('#ch-type').inputValue(), 'serial');
-    await page.locator('#ch-type').selectOption('jlinkRtt');
+    await page.locator('#ch-step1').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ch-type-grid .type-card').count(), 5);
+    await page.screenshot({ path: path.join(output, 'channel-dialog-step1-light.png') });
+    await page.locator('#ch-type-grid .type-card[data-type="jlinkRtt"]').click();
+    await page.locator('#ch-next').click();
+    await page.locator('#ch-step2').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#ch-type').inputValue(), 'jlinkRtt');
     assert.equal(await page.locator('#ch-rtt-mode').inputValue(), 'usb');
     await page.screenshot({ path: path.join(output, 'channel-dialog-light.png') });
@@ -336,9 +354,10 @@ try {
     peer.end();
     await waitUntil(async () => (await runtimeOf(rttId)).state === 'stopped', 'RTT bridge EOF did not close');
     assert.equal((await runtimeOf(rttId)).stateReason.code, 'connection_closed');
-    // Verify stopped RTT channel can be edited and restores bridge settings cleanly.
+    // Verify stopped RTT channel can be edited directly in Step 2 and restores bridge settings cleanly.
     await page.locator('#btn-edit').click();
     await page.locator('#dlg-channel').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ch-step2').isVisible(), true);
     assert.equal(await page.locator('#ch-type').inputValue(), 'jlinkRtt');
     assert.equal(await page.locator('#ch-rtt-mode').inputValue(), 'bridge');
     assert.equal(await page.locator('#ch-rtt-port').inputValue(), String(rttPort));
@@ -403,10 +422,10 @@ try {
     await page.locator('#btn-pause').click();
     await page.waitForFunction(() => document.querySelector('#msglist').childElementCount === 2000);
     assert.match(await page.locator('#evicted-note').innerText(), /移出视图/);
-    await page.locator('#filter-dir').selectOption('tx');
+    await page.locator('input[name="filter-dir"][value="tx"]').check();
     await udpSend(Buffer.from([1]), udpPort);
     await waitUntil(async () => (await runtimeOf(udpId)).counters.rxEvents === '2054', 'Filter stopped capture');
-    await page.locator('#filter-dir').selectOption('');
+    await page.locator('input[name="filter-dir"][value=""]').check();
     await page.locator('#btn-clear').click();
     await udpSend(Buffer.from([0, 255]), udpPort);
     await waitUntil(async () => (await runtimeOf(udpId)).counters.rxEvents === '2055', 'Clear stopped capture');
@@ -500,7 +519,9 @@ try {
   await step('analysis_counters_filters_parsers_and_presets', async () => {
     await showView('analysis');
     await page.waitForFunction(() => document.querySelector('#an-counters').textContent.includes('主控板 RTT'));
+    await page.waitForFunction(() => document.querySelector('#kpi-frames').textContent !== '0');
     await page.waitForFunction(() => document.querySelector('#an-parsers').textContent.includes('J-Link RTT首版不支持 Modbus 解析'));
+    await page.screenshot({ path: path.join(output, 'analysis-light.png') });
     await page.locator('#flt-name').fill('RTT 接收日志');
     await page.locator('#flt-dir').selectOption('rx');
     await page.locator('#flt-channel').selectOption(rttId);
@@ -509,9 +530,9 @@ try {
     await page.locator('#an-filters button', { hasText: '应用到终端' }).click();
     await page.locator('#view-terminal').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#filter-channel').inputValue(), rttId);
-    assert.equal(await page.locator('#filter-dir').inputValue(), 'rx');
+    assert.equal(await page.locator('input[name="filter-dir"][value="rx"]').isChecked(), true);
     await page.locator('#filter-channel').selectOption('');
-    await page.locator('#filter-dir').selectOption('');
+    await page.locator('input[name="filter-dir"][value=""]').check();
     await showView('settings');
     await page.locator('#pr-name').fill('RTT 心跳');
     await page.locator('#pr-enc').selectOption('text');
@@ -528,6 +549,16 @@ try {
   });
 
   await step('themes_contrast_and_reduced_motion', async () => {
+    // Verify manual Activity Bar theme toggle & Settings reset to system mode.
+    await page.locator('#btn-theme').click();
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'dark');
+    await page.locator('#btn-theme').click();
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), 'light');
+    await showView('settings');
+    await page.locator('#set-theme').selectOption('system');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-theme')), null);
+    await showView('modbus');
+
     const ratios = {};
     for (const theme of ['light', 'dark']) {
       ratios[theme] = await contrast(theme);
@@ -549,7 +580,10 @@ try {
     for (let i = 0; i < 22; i++) { await page.keyboard.press('Tab'); assert.equal(await page.evaluate(() => document.querySelector('#drawer').contains(document.activeElement)), true); }
     await page.keyboard.press('Escape'); assert.equal(await page.evaluate(() => document.activeElement.id), 'btn-menu');
     await page.locator('#btn-menu').click(); await page.locator('#btn-add-channel').click();
-    await page.locator('#ch-type').selectOption('tcpClient');
+    await page.locator('#ch-step1').waitFor({ state: 'visible' });
+    await page.locator('#ch-type-grid .type-card[data-type="tcpClient"]').click();
+    await page.locator('#ch-next').click();
+    await page.locator('#ch-step2').waitFor({ state: 'visible' });
     await page.locator('#ch-tport').fill('0'); await page.locator('#ch-save').click();
     await page.waitForFunction(() => document.querySelector('#ch-error').textContent.includes('主机'));
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ch-host');

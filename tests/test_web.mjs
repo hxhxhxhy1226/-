@@ -1,4 +1,4 @@
-// 纯行为回归：使用最小 DOM 和 fetch 替身检查前端字节规则、目标选择与异步竞态。
+// 纯行为回归：使用最小 DOM 和 fetch 替身检查前端字节规则、流式解码合包、两步式弹窗、目标选择与异步竞态。
 // 不替代真实浏览器的布局、键盘操作或真实设备验收。Node 仅用于开发验证，
 // 产品运行时不依赖 Node，也不需要 package.json 或第三方测试库。
 // 运行：node --test tests/test_web.mjs（已在 Node v24.16.0 验证）。
@@ -15,9 +15,22 @@ class FakeElement {
     this.attributes = new Map();
     this.events = new Map();
     this.dataset = {};
-    this.classList = { toggle() {} };
+    this.classes = new Set();
+    this.classList = {
+      toggle: (cls, force) => {
+        const next = force === undefined ? !this.classes.has(cls) : !!force;
+        if (next) this.classes.add(cls); else this.classes.delete(cls);
+        return next;
+      },
+      contains: (cls) => this.classes.has(cls),
+    };
     this.isConnected = true;
   }
+  set className(v) {
+    this._className = String(v);
+    this.classes = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return this._className || ''; }
   addEventListener(type, fn) {
     if (!this.events.has(type)) this.events.set(type, []);
     this.events.get(type).push(fn);
@@ -31,16 +44,22 @@ class FakeElement {
   removeAttribute(key) { this.attributes.delete(key); }
   replaceChildren(...nodes) { this.children = nodes; }
   append(node) {
-    if (node.tagName === '#FRAGMENT') this.children.push(...node.children);
-    else this.children.push(node);
+    if (node && node.tagName === '#FRAGMENT') this.children.push(...node.children);
+    else if (node !== null && node !== undefined) this.children.push(node);
   }
+  remove() {}
   insertBefore(node, ref) {
     const idx = ref ? this.children.indexOf(ref) : -1;
     if (idx >= 0) this.children.splice(idx, 0, node);
     else this.children.push(node);
   }
   get childElementCount() { return this.children.length; }
-  querySelector(selector) { return this.children.find((node) => selector === `.${node.className}`); }
+  querySelector(selector) {
+    const cls = selector.startsWith('.') ? selector.slice(1) : null;
+    return this.children.find((node) => node instanceof FakeElement && (
+      selector === `.${node.className}` || (cls && node.classes.has(cls))
+    ));
+  }
   querySelectorAll() { return []; }
   focus() { document.activeElement = this; }
   showModal() { this.open = true; }
@@ -62,18 +81,27 @@ const viewRadios = new Map(['auto', 'hex', 'text'].map((value) => {
   radio.checked = value === 'auto';
   return [value, radio];
 }));
+const dirRadios = new Map(['', 'rx', 'tx'].map((value) => {
+  const radio = new FakeElement('input');
+  radio.value = value;
+  radio.checked = value === '';
+  return [value, radio];
+}));
 globalThis.Node = FakeElement;
 globalThis.document = {
   activeElement: null,
+  documentElement: new FakeElement('html'),
   getElementById: get,
   createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
   createDocumentFragment: () => new FakeElement('#fragment'),
   querySelector: (query) => query === 'input[name="send-enc"]:checked'
     ? [...radios.values()].find((r) => r.checked)
     : radios.get(query.match(/value="([^"]+)"/)?.[1]),
   querySelectorAll: (query) => query === 'dialog' ? [get('dlg-confirm'), get('dlg-channel')]
     : query === 'input[name="term-view"]' ? [...viewRadios.values()]
-      : query === 'input[name="send-enc"]' ? [...radios.values()] : [],
+      : query === 'input[name="filter-dir"]' ? [...dirRadios.values()]
+        : query === 'input[name="send-enc"]' ? [...radios.values()] : [],
 };
 // Rendering is outside this behavior-only fixture unless a test explicitly flushes frames.
 const frames = [];
@@ -94,7 +122,7 @@ const { initModbus } = await import(moduleUrl('modbus'));
 const { initDialogs } = await import(moduleUrl('dialogs'));
 const { initChannelDialog, openChannelDialog } = await import(moduleUrl('channel-dialog'));
 const { initChannels } = await import(moduleUrl('channels'));
-const { initTerminal } = await import(moduleUrl('terminal'));
+const { initTerminal, applyTerminalFilter } = await import(moduleUrl('terminal'));
 const ops = await import(moduleUrl('ops'));
 useSession({ token: 'test-only-token', instanceId: 'test-only-instance' });
 
@@ -208,22 +236,42 @@ await test('an old channel-save response preserves the reopened dialog and its n
   await get('ch-cancel').fire('click');
 });
 
-await test('RTT is unified inside Add Channel dialog with type/mode switching and validation', async () => {
+await test('two-step Add Channel dialog exposes only 5 real types and validates RTT USB/bridge', async () => {
   assert.equal(get('btn-add-rtt'), undefined, 'independent Add RTT button must not exist');
+  assert.equal(get('ch-type-grid').children.length, 5, 'only the 5 backend-supported channel types may appear');
+  const cardTypes = get('ch-type-grid').children.map((c) => c.dataset.type);
+  assert.deepEqual(cardTypes, ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp']);
+
   const before = requests.length;
   await get('btn-add-channel').fire('click');
+  // Step 1: type picker grid
+  assert.equal(get('ch-step1').hidden, false);
+  assert.equal(get('ch-step2').hidden, true);
   assert.equal(get('ch-type').value, 'serial');
+  assert.equal(requests.length, before, 'ports are fetched only once entering serial config');
+
+  // Advance to Step 2 with default serial
+  await get('ch-next').fire('click');
+  assert.equal(get('ch-step1').hidden, true);
+  assert.equal(get('ch-step2').hidden, false);
   assert.equal(get('fs-serial').hidden, false);
   assert.equal(get('fs-jlinkRtt').hidden, true);
   assert.equal(requests.length, before + 1);
   pending.shift()(response({ ports: [] }));
-  get('ch-type').value = 'jlinkRtt';
-  await get('ch-type').fire('change');
+
+  // Step back to Step 1 and pick J-Link RTT card
+  await get('ch-back').fire('click');
+  assert.equal(get('ch-step1').hidden, false);
+  assert.equal(get('ch-step2').hidden, true);
+  const rttCard = get('ch-type-grid').children.find((c) => c.dataset.type === 'jlinkRtt');
+  await rttCard.fire('click');
+  await get('ch-next').fire('click');
   assert.equal(requests.length, before + 1);
   assert.equal(get('fs-serial').hidden, true);
   assert.equal(get('fs-jlinkRtt').hidden, false);
   assert.equal(get('ch-rtt-usb').hidden, false);
   assert.equal(get('ch-rtt-bridge').hidden, true);
+
   await get('form-channel').fire('submit');
   assert.equal(get('ch-rtt-device').getAttribute('aria-invalid'), 'true');
   get('ch-rtt-device').value = 'STM32F407VG';
@@ -252,9 +300,12 @@ await test('RTT is unified inside Add Channel dialog with type/mode switching an
   select('a');
 });
 
-await test('RTT edit restores bridge settings, switches modes and submits only active fields', async () => {
+await test('RTT edit jumps directly to Step 2, restores bridge settings, switches modes and submits only active fields', async () => {
   const settings = { mode: 'bridge', host: '::1', port: 19100, connectTimeoutMs: 42 };
   openChannelDialog({ channel: { id: 'rtt', type: 'jlinkRtt', settings } });
+  assert.equal(get('ch-step1').hidden, true);
+  assert.equal(get('ch-step2').hidden, false);
+  assert.equal(get('ch-steps').hidden, true);
   assert.equal(get('ch-rtt-mode').value, 'bridge');
   assert.equal(get('ch-rtt-host').value, '::1');
   assert.equal(get('ch-rtt-port').value, '19100');
@@ -273,36 +324,53 @@ await test('RTT edit restores bridge settings, switches modes and submits only a
   select('a');
 });
 
-await test('RTT logs render fragmented UTF-8 per channel/direction; Hex, gaps and close preserve byte boundaries', async () => {
+await test('RTT, serial, TCP & UDP terminal: fragmented UTF-8, 1B+14B coalescing, UDP non-coalescing and strict row boundaries', async () => {
   const priorRaf = globalThis.requestAnimationFrame;
   globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
   globalThis.ResizeObserver = class { observe() {} };
-  const ch = { id: 'rtt', displayName: '固件', type: 'jlinkRtt', settings: { mode: 'bridge', host: '127.0.0.1', port: 19021 } };
-  S.project.channels.push(ch);
-  S.runtimes.set(ch.id, { state: 'running', peers: [] });
-  const data = (bytes, channelId = ch.id, direction = 'rx') => emit('data', {
-    channelId, direction, timestampUs: '1', byteCount: bytes.length, data: util.bytesToB64(Uint8Array.from(bytes)),
-  });
-  const lastBytes = () => get('msglist').children.at(-1).querySelector('.bytes').textContent;
+  const rttCh = { id: 'rtt', displayName: '固件', type: 'jlinkRtt', settings: { mode: 'bridge', host: '127.0.0.1', port: 19021 } };
+  const serCh = { id: 'ser', displayName: '串口12', type: 'serial', settings: { portName: 'COM12', baudRate: 1000000, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none' } };
+  const srvCh = { id: 'srv', displayName: '服务端', type: 'tcpServer', settings: { localAddress: '127.0.0.1', localPort: 9000 } };
+  const udpCh = { id: 'udp', displayName: '数据报', type: 'udp', settings: { localAddress: '127.0.0.1', localPort: 8000, remoteAddress: '127.0.0.1', remotePort: 8001 } };
+  S.project.channels.push(rttCh, serCh, srvCh, udpCh);
+  S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+  for (const c of [rttCh, serCh, srvCh, udpCh]) S.runtimes.set(c.id, { state: 'running', peers: [] });
+
+  let clockUs = 1_000_000n;
+  const dataAt = (bytes, { channelId = rttCh.id, direction = 'rx', tsUs = null, gapUs = 25000n, peerId, truncated } = {}) => {
+    if (tsUs != null) clockUs = BigInt(tsUs);
+    else clockUs += BigInt(gapUs);
+    emit('data', {
+      channelId, direction, timestampUs: String(clockUs), byteCount: bytes.length,
+      data: util.bytesToB64(Uint8Array.from(bytes)),
+      ...(peerId ? { peerId } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    });
+  };
+  const lastRow = () => get('msglist').children.at(-1);
+  const lastBytes = () => lastRow().querySelector('.bytes').textContent;
+  const lastLen = () => lastRow().querySelector('.len').textContent;
   const chooseView = async (value) => {
     for (const r of viewRadios.values()) r.checked = r.value === value;
     await viewRadios.get(value).fire('change');
   };
+
   try {
     initTerminal();
+    // 1. Existing RTT cross-chunk UTF-8, Hex view, search, gap & EOF behavior
     const encoded = util.utf8('接收\r\n第二行\t\x00');
-    data(encoded.subarray(0, 2));
+    dataAt(encoded.subarray(0, 2));
     assert.equal(lastBytes(), '');
-    data([0x41], 'a');
+    dataAt([0x41], { channelId: 'a' });
     assert.equal(lastBytes(), '41'); // generic binary channel alongside RTT text
-    data([0x21], ch.id, 'tx');
+    dataAt([0x21], { channelId: rttCh.id, direction: 'tx' });
     assert.equal(lastBytes(), '!');
-    data(encoded.subarray(2));
+    dataAt(encoded.subarray(2));
     assert.equal(lastBytes(), '接收\r\n第二行\t␀');
     await chooseView('hex');
     assert.equal(lastBytes(), util.toHex(encoded.subarray(2)));
-    select(ch.id);
-    data([0x42]);
+    select(rttCh.id);
+    dataAt([0x42]);
     assert.equal(lastBytes(), '42'); // explicit view survives selection and more input
     await chooseView('auto');
     assert.equal(lastBytes(), 'B');
@@ -314,23 +382,111 @@ await test('RTT logs render fragmented UTF-8 per channel/direction; Hex, gaps an
     get('filter-search').value = '';
     await get('filter-search').fire('input');
     assert.equal(get('msglist').childElementCount, totalBeforeSearch);
-    data(encoded.subarray(0, 2));
+    dataAt(encoded.subarray(0, 2));
     emit('gap', 'sequence_gap');
-    data(encoded.subarray(2, 3));
-    assert.equal(lastBytes(), '�');
-    data(encoded.subarray(0, 2));
-    S.runtimes.get(ch.id).state = 'stopped';
-    emit('runtime', ch.id);
-    assert.equal(lastBytes(), '�'); // EOF reports an unfinished character on the original row
+    dataAt(encoded.subarray(2, 3));
+    assert.equal(lastBytes(), '\uFFFD');
+    dataAt(encoded.subarray(0, 2));
+    S.runtimes.get(rttCh.id).state = 'stopped';
+    emit('runtime', rttCh.id);
+    assert.equal(lastBytes(), '\uFFFD'); // EOF reports an unfinished character on the original row
     const before = requests.length;
     await get('mb-preview').fire('click');
     await get('mb-send').fire('click');
     assert.equal(requests.length, before, 'RTT exposes no Modbus request or preview');
+
+    // 2. Serial 1 B + 14 B split ("the tatle is sb") coalesces within <= 15 ms & preserves exact Hex
+    await get('btn-clear').fire('click');
+    await chooseView('text');
+    const sentence = util.utf8('the tatle is sb');
+    const rowsBeforeSerial = get('msglist').childElementCount;
+    dataAt(sentence.subarray(0, 1), { channelId: serCh.id, direction: 'rx', gapUs: 30000n }); // 1 B ('t')
+    dataAt(sentence.subarray(1), { channelId: serCh.id, direction: 'rx', gapUs: 2000n });     // 14 B ('he tatle is sb') 2 ms later
+    assert.equal(get('msglist').childElementCount, rowsBeforeSerial + 1, '1B + 14B within 2 ms must coalesce into 1 row');
+    assert.equal(lastLen(), '15 B');
+    assert.equal(lastBytes(), 'the tatle is sb');
+    await chooseView('hex');
+    assert.equal(lastBytes(), util.toHex(sentence), 'coalesced row must preserve all 15 original bytes');
+
+    // Gap > 15 ms starts a new row
+    dataAt([0xAA, 0x55], { channelId: serCh.id, direction: 'rx', gapUs: 20000n });
+    assert.equal(get('msglist').childElementCount, rowsBeforeSerial + 2);
+    assert.equal(lastLen(), '2 B');
+
+    // Coalesce toggle button disables coalescing when turned off
+    await get('btn-coalesce').fire('click');
+    assert.equal(get('btn-coalesce').getAttribute('aria-pressed'), 'false');
+    dataAt([0x31], { channelId: serCh.id, direction: 'rx', gapUs: 30000n });
+    dataAt([0x32], { channelId: serCh.id, direction: 'rx', gapUs: 1000n }); // 1 ms later, but coalesce is off
+    assert.equal(get('msglist').childElementCount, rowsBeforeSerial + 4);
+    await get('btn-coalesce').fire('click');
+    assert.equal(get('btn-coalesce').getAttribute('aria-pressed'), 'true');
+
+    // 3. Cross-chunk Chinese UTF-8 on Serial & TCP (including multi-peer tcpServer isolation)
+    await get('btn-clear').fire('click');
+    await chooseView('text');
+    const cnSerial = util.utf8('串口中文不乱码');
+    dataAt(cnSerial.subarray(0, 1), { channelId: serCh.id, direction: 'rx', gapUs: 30000n });
+    dataAt(cnSerial.subarray(1, 5), { channelId: serCh.id, direction: 'rx', gapUs: 3000n });
+    dataAt(cnSerial.subarray(5), { channelId: serCh.id, direction: 'rx', gapUs: 4000n });
+    assert.equal(lastBytes(), '串口中文不乱码');
+    assert.equal(lastLen(), `${cnSerial.length} B`);
+
+    // Even when > 15 ms apart (separate rows), tcpClient stateful TextDecoder prevents U+FFFD!
+    const cnTcp = util.utf8('跨包解码');
+    dataAt(cnTcp.subarray(0, 2), { channelId: 'a', direction: 'rx', gapUs: 30000n });
+    assert.equal(lastBytes(), '');
+    dataAt(cnTcp.subarray(2), { channelId: 'a', direction: 'rx', gapUs: 30000n });
+    assert.equal(lastBytes(), '跨包解码');
+
+    // tcpServer isolates decoders per peerId AND never coalesces across different peerIds
+    const p1Bytes = util.utf8('甲');
+    const p2Bytes = util.utf8('乙');
+    const beforePeers = get('msglist').childElementCount;
+    dataAt(p1Bytes.subarray(0, 2), { channelId: srvCh.id, direction: 'rx', peerId: 'p-1', gapUs: 30000n });
+    dataAt(p2Bytes.subarray(0, 2), { channelId: srvCh.id, direction: 'rx', peerId: 'p-2', gapUs: 1000n });
+    dataAt(p1Bytes.subarray(2), { channelId: srvCh.id, direction: 'rx', peerId: 'p-1', gapUs: 1000n });
+    dataAt(p2Bytes.subarray(2), { channelId: srvCh.id, direction: 'rx', peerId: 'p-2', gapUs: 1000n });
+    assert.equal(get('msglist').childElementCount, beforePeers + 4, 'interleaved peerIds must never coalesce');
+    assert.equal(get('msglist').children.at(-2).querySelector('.bytes').textContent, '甲');
+    assert.equal(get('msglist').children.at(-1).querySelector('.bytes').textContent, '乙');
+
+    // 4. UDP datagrams NEVER coalesce even at 0 ms gap, preserving empty datagrams
+    const beforeUdp = get('msglist').childElementCount;
+    dataAt([0x00, 0xFF], { channelId: udpCh.id, direction: 'rx', gapUs: 30000n });
+    dataAt([0x41], { channelId: udpCh.id, direction: 'rx', gapUs: 0n });
+    dataAt([], { channelId: udpCh.id, direction: 'rx', gapUs: 0n });
+    assert.equal(get('msglist').childElementCount, beforeUdp + 3, 'UDP datagrams must strictly preserve boundaries');
+    assert.match(renderedText(lastRow()), /空数据报/);
+
+    // 5. Direction alternation (RX <-> TX), lineError event, and 4096B boundary force row breaks
+    const beforeBounds = get('msglist').childElementCount;
+    dataAt([0x41], { channelId: serCh.id, direction: 'rx', gapUs: 30000n });
+    dataAt([0x42], { channelId: serCh.id, direction: 'tx', gapUs: 1000n });
+    dataAt([0x43], { channelId: serCh.id, direction: 'rx', gapUs: 1000n });
+    assert.equal(get('msglist').childElementCount, beforeBounds + 3, 'RX <-> TX alternation must force line break');
+
+    emit('lineError', { channelId: serCh.id, timestampUs: String(clockUs + 500n), errors: ['framing'] });
+    dataAt([0x44], { channelId: serCh.id, direction: 'rx', gapUs: 1000n });
+    assert.equal(get('msglist').childElementCount, beforeBounds + 5, 'event row must seal previous data row');
+
+    const beforeCap = get('msglist').childElementCount;
+    dataAt(new Uint8Array(3000).fill(0x55), { channelId: serCh.id, direction: 'rx', gapUs: 60000n });
+    dataAt(new Uint8Array(2000).fill(0xAA), { channelId: serCh.id, direction: 'rx', gapUs: 25000n });
+    assert.equal(get('msglist').childElementCount, beforeCap + 2, 'coalescing must not exceed MAX_ROW_BYTES=4096');
+
+    // Saved filter syncs segmented direction radios
+    applyTerminalFilter({ direction: 'rx', channelId: serCh.id });
+    assert.equal(dirRadios.get('rx').checked, true);
+    applyTerminalFilter({ direction: 'both', channelId: '' });
+    assert.equal(dirRadios.get('').checked, true);
+    await chooseView('auto');
   } finally {
     globalThis.requestAnimationFrame = priorRaf;
     delete globalThis.ResizeObserver;
-    S.project.channels.pop();
-    S.runtimes.delete(ch.id);
+    S.project.channels.splice(-4, 4);
+    S.channelMap = new Map(S.project.channels.map((c) => [c.id, c]));
+    for (const c of [rttCh, serCh, srvCh, udpCh]) S.runtimes.delete(c.id);
     select('a');
   }
 });
@@ -411,6 +567,9 @@ await test('sendbar updates placeholder per encoding and navigates send history 
 
 await test('serial dialog supports preset and custom baud rates plus clickable port chips', async () => {
   await get('btn-add-channel').fire('click');
+  assert.equal(get('ch-step1').hidden, false);
+  await get('ch-next').fire('click');
+  assert.equal(get('ch-step2').hidden, false);
   assert.equal(get('ch-baud').value, '115200');
   assert.equal(get('ch-baud-custom').hidden, true);
   pending.shift()(response({ ports: [{ portName: 'COM12', friendlyName: 'USB-SERIAL CH340 (COM12)' }] }));
@@ -427,8 +586,9 @@ await test('serial dialog supports preset and custom baud rates plus clickable p
   assert.equal(JSON.parse(requests.at(-1).init.body).settings.baudRate, 74880);
   pending.shift()(response({ channel: { id: 'com12' } }, 201));
   await saved;
-  // Editing restores non-standard baud rate into custom input cleanly.
+  // Editing restores non-standard baud rate into custom input cleanly and jumps directly to Step 2.
   openChannelDialog({ channel: { id: 'com12', type: 'serial', settings: { portName: 'COM12', baudRate: 74880, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none' } } });
+  assert.equal(get('ch-step2').hidden, false);
   assert.equal(get('ch-baud').value, 'custom');
   assert.equal(get('ch-baud-custom').value, '74880');
   assert.equal(get('ch-baud-custom').hidden, false);

@@ -4,8 +4,38 @@
 export const STATE_TEXT = { stopped: '已停止', opening: '正在打开', running: '运行中', error: '错误', closing: '正在关闭' };
 export const STATE_ICON = { stopped: '○', opening: '◔', running: '●', error: '⚠︎', closing: '◕' };
 export const TYPE_TEXT = { serial: '串口', jlinkRtt: 'J-Link RTT', tcpClient: 'TCP 客户端', tcpServer: 'TCP 服务器', udp: 'UDP' };
+export const TYPE_DESC = {
+  serial: 'UART / RS232 / RS485 物理串口',
+  jlinkRtt: 'SEGGER RTT 通道 0（USB 直连或已有服务）',
+  tcpClient: '主动连接远程 TCP 设备或服务端',
+  tcpServer: '本机监听端口，支持多对端独立收发',
+  udp: '无连接数据报，严格保留报文边界与来源',
+};
+export const TYPE_ICON_SHAPES = {
+  serial: [
+    ['rect', { x: 3, y: 7, width: 18, height: 10, rx: 2 }],
+    ['path', { d: 'M7 11h.01M11 11h.01M15 11h.01M7 14h10' }],
+  ],
+  jlinkRtt: [
+    ['rect', { x: 5, y: 5, width: 14, height: 14, rx: 2 }],
+    ['path', { d: 'M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3' }],
+    ['path', { d: 'M9.5 15v-4l3 2.5L15 11v4' }],
+  ],
+  tcpClient: [
+    ['rect', { x: 2, y: 8, width: 13, height: 8, rx: 2 }],
+    ['path', { d: 'M15 12h7M19 9l3 3-3 3' }],
+  ],
+  tcpServer: [
+    ['rect', { x: 9, y: 4, width: 13, height: 10, rx: 2 }],
+    ['path', { d: 'M9 9H2M5 6L2 9l3 3M13 18h6M16 14v4' }],
+  ],
+  udp: [
+    ['circle', { cx: 12, cy: 12, r: 9 }],
+    ['path', { d: 'M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18' }],
+  ],
+};
 export const PARITY_TEXT = { none: '无校验', odd: '奇校验', even: '偶校验', mark: '标记', space: '空格' };
-export const FLOW_TEXT = { none: '无', hardware: '硬件（RTS/CTS）', software: '软件（XON/XOFF）' };
+export const FLOW_TEXT = { none: '无流控', hardware: 'RTS/CTS', software: 'XON/XOFF' };
 
 export const DISABLED = {
   unsupported: '首版不支持',
@@ -89,6 +119,30 @@ export function channelSummary(ch) {
     case 'tcpServer': return `监听 ${hostPort(s.localAddress, s.localPort)}`;
     case 'udp': return `${hostPort(s.localAddress, s.localPort)} → ${s.remoteAddress ? hostPort(s.remoteAddress, s.remotePort) : '无远端'}`;
     default: return '';
+  }
+}
+export function channelChips(ch) {
+  const s = (ch && ch.settings) || {};
+  switch (ch && ch.type) {
+    case 'serial':
+      return [
+        s.portName || '未设端口',
+        String(s.baudRate || ''),
+        `${s.dataBits}${PARITY_LETTER[s.parity] || '?'}${s.stopBits}`,
+        FLOW_TEXT[s.flowControl] || '无流控',
+      ].filter(Boolean);
+    case 'jlinkRtt':
+      return s.mode === 'bridge'
+        ? ['RTT 0', '已有服务', hostPort(s.host, s.port)]
+        : ['RTT 0', 'USB', s.device, `${s.interface} ${s.speedKHz} kHz`, s.serialNumber ? `S/N ${s.serialNumber}` : ''].filter(Boolean);
+    case 'tcpClient':
+      return ['TCP 客户端', hostPort(s.host, s.port), `超时 ${s.connectTimeoutMs} ms`];
+    case 'tcpServer':
+      return ['TCP 监听', hostPort(s.localAddress, s.localPort)];
+    case 'udp':
+      return ['UDP', `本地 ${hostPort(s.localAddress, s.localPort)}`, s.remoteAddress ? `远端 ${hostPort(s.remoteAddress, s.remotePort)}` : '仅接收'];
+    default:
+      return [];
   }
 }
 export function channelName(ch) {

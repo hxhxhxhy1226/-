@@ -1,46 +1,91 @@
-// analysis.js: 数据分析 (ARCHITECTURE.md #ui 终端与分析, docs/API.md §3, §11). Counters come
-// from the snapshot plus data events. Saved filters and parser bindings are project
-// settings: PUT /projects/settings replaces the whole list, and the page redraws from the
-// project.updated event rather than from its own copy. 波形首版未提供.
-import { $, el, option, fmtCount, newId, onFrame, replaceKeepFocus } from './util.js';
+// analysis.js: 数据分析 (ARCHITECTURE.md #ui 终端与分析, docs/API.md §3, §11). Counters and
+// KPI summary cards come from the snapshot plus data events. Saved filters and parser
+// bindings are project settings: PUT /projects/settings replaces the whole list, and the
+// page redraws from the project.updated event rather than from its own copy.
+import { $, el, svgEl, option, big, fmtCount, fmtBytes, newId, onFrame, replaceKeepFocus } from './util.js';
 import { S, on, emit, channels, channelById, runtime } from './state.js';
-import { TYPE_TEXT, channelName, channelSummary, stateView } from './labels.js';
+import { TYPE_TEXT, TYPE_ICON_SHAPES, channelName, channelSummary, stateView } from './labels.js';
 import { commitSettings } from './ops.js';
 import { applyTerminalFilter } from './terminal.js';
 
 const DIR_TEXT = { both: '双向', rx: '只看接收 RX', tx: '只看发送 TX' };
 const PROTOCOL = { rtu: 'modbusRtu', tcp: 'modbusTcp' };
 const PROTOCOL_TEXT = { modbusRtu: 'Modbus RTU', modbusTcp: 'Modbus TCP' };
-const counterRows = new Map(); // channelId -> {tr, cells}
+const counterRows = new Map(); // channelId -> {tr, cells, typeIco, nameTxt, ico, st, renderedType}
 
 const list = (k) => (S.project && Array.isArray(S.project[k]) ? S.project[k] : []);
-const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };
+const setText = (n, t) => { if (n && n.textContent !== t) n.textContent = t; };
 
-// ---- counters (updated in place; no focusable content) ----
+// ---- KPI summary & counters (updated in place; no focusable content) ----
 function counterRow() {
+  const typeIco = el('span', { class: 'ch-type-ico sm-ico', 'aria-hidden': 'true' });
+  const nameTxt = el('span', { class: 'an-ch-name' });
   const ico = el('span', { class: 'ico', 'aria-hidden': 'true' });
   const st = el('span');
-  const cells = [el('th', { scope: 'row' }), el('td', { class: 'state' }, ico, st)];
-  for (let i = 0; i < 4; i++) cells.push(el('td', { class: 'num mono' }));
-  return { tr: el('tr', {}, cells), cells, ico, st };
+  const cells = [
+    el('th', { scope: 'row' }, el('span', { class: 'an-ch-wrap' }, typeIco, nameTxt)),
+    el('td', { class: 'state' }, ico, ' ', st),
+    el('td', { class: 'num mono rx-c' }),
+    el('td', { class: 'num mono tx-c' }),
+    el('td', { class: 'num mono' }),
+    el('td', { class: 'num mono' }),
+  ];
+  return { tr: el('tr', {}, cells), cells, typeIco, nameTxt, ico, st, renderedType: '' };
 }
 
 const renderCounters = onFrame(() => {
   const body = $('an-counters');
+  const all = channels();
   for (const [id, r] of counterRows) if (!channelById(id)) { r.tr.remove(); counterRows.delete(id); }
-  channels().forEach((ch, i) => {
+
+  let totRxBytes = 0n;
+  let totTxBytes = 0n;
+  let totRxEvents = 0n;
+  let totTxEvents = 0n;
+  let runningCount = 0;
+  let errorCount = 0;
+
+  all.forEach((ch, i) => {
     let r = counterRows.get(ch.id);
     if (!r) { r = counterRow(); counterRows.set(ch.id, r); }
     if (body.children[i] !== r.tr) body.insertBefore(r.tr, body.children[i] || null);
+    if (r.renderedType !== ch.type) {
+      r.renderedType = ch.type;
+      r.typeIco.className = `ch-type-ico sm-ico ico-${ch.type}`;
+      r.typeIco.replaceChildren(svgEl('0 0 24 24', TYPE_ICON_SHAPES[ch.type] || TYPE_ICON_SHAPES.serial));
+    }
     const c = S.counters.get(ch.id) || {};
+    const rxB = big(c.rxBytes);
+    const txB = big(c.txBytes);
+    const rxE = big(c.rxEvents);
+    const txE = big(c.txEvents);
+    totRxBytes += rxB;
+    totTxBytes += txB;
+    totRxEvents += rxE;
+    totTxEvents += txE;
+
     const sv = stateView(ch, runtime(ch.id));
-    setText(r.cells[0], channelName(ch));
+    if (sv.state === 'running') runningCount++;
+    else if (sv.state === 'error') errorCount++;
+
+    setText(r.nameTxt, channelName(ch));
     setText(r.ico, sv.icon);
     r.ico.className = `ico st-${sv.state}`;
     setText(r.st, sv.text);
-    [c.rxBytes, c.txBytes, c.rxEvents, c.txEvents].forEach((v, k) => setText(r.cells[k + 2], fmtCount(v)));
+    [rxB, txB, rxE, txE].forEach((v, k) => setText(r.cells[k + 2], fmtCount(v)));
   });
-  $('an-counters-empty').hidden = channels().length > 0;
+
+  $('an-counters-empty').hidden = all.length > 0;
+  setText($('kpi-rx'), fmtBytes(totRxBytes));
+  setText($('kpi-rx-sub'), `${fmtCount(totRxBytes)} 字节`);
+  setText($('kpi-tx'), fmtBytes(totTxBytes));
+  setText($('kpi-tx-sub'), `${fmtCount(totTxBytes)} 字节`);
+  setText($('kpi-frames'), fmtCount(totRxEvents + totTxEvents));
+  setText($('kpi-frames-sub'), `RX ${fmtCount(totRxEvents)} · TX ${fmtCount(totTxEvents)}`);
+  setText($('kpi-active'), `${runningCount} / ${all.length}`);
+  setText($('kpi-active-sub'), errorCount
+    ? `${runningCount} 运行中 · ${errorCount} 错误`
+    : runningCount ? `${runningCount} 个通道运行中` : '当前无运行通道');
 });
 
 const commit = (patch, noteId, okText) => commitSettings(patch, $(noteId), okText);
@@ -61,8 +106,8 @@ function renderFilters() {
       el('span', { class: 'txt' }, el('span', { class: 'nm', text: f.name || f.id }),
         el('span', { class: 'sub', text: `${DIR_TEXT[f.direction] || f.direction} · ${ch ? channelName(ch) : '全部通道'}` })),
       el('span', { class: 'actions' },
-        el('button', { type: 'button', dataset: { key: `${f.id}:apply` }, onclick: () => { applyTerminalFilter(f); emit('view', 'terminal'); } }, '应用到终端'),
-        el('button', { type: 'button', dataset: { key: `${f.id}:del` }, 'aria-label': `删除筛选 ${f.name || f.id}`, onclick: () => removeFilter(f) }, '删除')));
+        el('button', { type: 'button', class: 'small primary', dataset: { key: `${f.id}:apply` }, onclick: () => { applyTerminalFilter(f); emit('view', 'terminal'); } }, '应用到终端'),
+        el('button', { type: 'button', class: 'small danger-ghost', dataset: { key: `${f.id}:del` }, 'aria-label': `删除筛选 ${f.name || f.id}`, onclick: () => removeFilter(f) }, '删除')));
   }), $('flt-name'));
   $('an-filters-empty').hidden = fl.length > 0;
 }

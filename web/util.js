@@ -12,6 +12,12 @@ export function big(v) {
   return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : 0n;
 }
 export const fmtCount = (v) => big(v).toLocaleString('zh-CN');
+export function fmtBytes(v) {
+  const n = big(v);
+  if (n >= 1048576n) return `${(Number(n) / 1048576).toFixed(2)} MB`;
+  if (n >= 1024n) return `${(Number(n) / 1024).toFixed(1)} KB`;
+  return `${n.toString()} B`;
+}
 
 // ---- time: UTC Unix microseconds -> local wall clock ----
 const p2 = (n) => String(n).padStart(2, '0');
@@ -119,6 +125,24 @@ export function el(tag, props, ...children) {
   return node;
 }
 export const option = (value, label, selected = false) => el('option', { value, selected }, label);
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+// Creates an inline SVG via DOM APIs (never innerHTML) so CSP and XSS rules stay strict.
+export function svgEl(viewBox, shapes, cls = 'svg-ico') {
+  const create = typeof document.createElementNS === 'function'
+    ? (tag) => document.createElementNS(SVG_NS, tag)
+    : (tag) => document.createElement(tag);
+  const svg = create('svg');
+  svg.setAttribute('viewBox', viewBox);
+  svg.setAttribute('aria-hidden', 'true');
+  if (cls) svg.setAttribute('class', cls);
+  for (const [tag, attrs] of shapes) {
+    const node = create(tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    svg.append(node);
+  }
+  return svg;
+}
 
 // Page-generated IDs for presets, filters and parsers: pre-1, flt-2, ...
 export function newId(prefix, list) {
