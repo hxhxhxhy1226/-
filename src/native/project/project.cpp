@@ -1,0 +1,843 @@
+#include "project/project.h"
+
+#include <algorithm>
+#include <initializer_list>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#include "core/bytes.h"
+#include "core/strings.h"
+
+namespace edt::project {
+
+// ------------------------------------------------------------ enum strings ----
+
+const char* toString(ChannelType t) {
+  switch (t) {
+    case ChannelType::Serial: return "serial";
+    case ChannelType::TcpClient: return "tcpClient";
+    case ChannelType::TcpServer: return "tcpServer";
+    case ChannelType::Udp: return "udp";
+    case ChannelType::JLinkRtt: return "jlinkRtt";
+  }
+  return "serial";
+}
+
+std::optional<ChannelType> channelTypeFromString(std::string_view s) {
+  for (ChannelType t : {ChannelType::Serial, ChannelType::TcpClient, ChannelType::TcpServer,
+                        ChannelType::Udp, ChannelType::JLinkRtt}) {
+    if (s == toString(t)) return t;
+  }
+  return std::nullopt;
+}
+
+const char* toString(Parity p) {
+  switch (p) {
+    case Parity::None: return "none";
+    case Parity::Odd: return "odd";
+    case Parity::Even: return "even";
+    case Parity::Mark: return "mark";
+    case Parity::Space: return "space";
+  }
+  return "none";
+}
+
+const char* toString(FlowControl f) {
+  switch (f) {
+    case FlowControl::None: return "none";
+    case FlowControl::Hardware: return "hardware";
+    case FlowControl::Software: return "software";
+  }
+  return "none";
+}
+
+double stopBitsValue(StopBits s) {
+  switch (s) {
+    case StopBits::One: return 1.0;
+    case StopBits::OnePointFive: return 1.5;
+    case StopBits::Two: return 2.0;
+  }
+  return 1.0;
+}
+
+double bitsPerCharacter(const SerialSettings& s) {
+  return 1.0 + s.dataBits + (s.parity == Parity::None ? 0.0 : 1.0) + stopBitsValue(s.stopBits);
+}
+
+ChannelType typeOf(const ChannelSettings& s) { return static_cast<ChannelType>(s.index()); }
+
+const char* toString(PresetEncoding e) {
+  switch (e) {
+    case PresetEncoding::Hex: return "hex";
+    case PresetEncoding::Base64: return "base64";
+    case PresetEncoding::Text: return "text";
+  }
+  return "hex";
+}
+
+const char* toString(FilterDirection d) {
+  switch (d) {
+    case FilterDirection::Rx: return "rx";
+    case FilterDirection::Tx: return "tx";
+    case FilterDirection::Both: return "both";
+  }
+  return "both";
+}
+
+const char* toString(ParserProtocol p) { return p == ParserProtocol::ModbusTcp ? "modbusTcp" : "modbusRtu"; }
+
+const Channel* Project::findChannel(std::string_view id) const {
+  for (const Channel& c : channels) {
+    if (c.id == id) return &c;
+  }
+  return nullptr;
+}
+
+Channel* Project::findChannel(std::string_view id) {
+  return const_cast<Channel*>(std::as_const(*this).findChannel(id));
+}
+
+const Parser* Project::parserFor(std::string_view channelId) const {
+  for (const Parser& p : parsers) {
+    if (p.channelId == channelId) return &p;
+  }
+  return nullptr;
+}
+
+// --------------------------------------------------------- address literals ----
+
+namespace {
+
+bool isDigit(char c) { return c >= '0' && c <= '9'; }
+
+bool isAsciiAlnum(char c) { return isDigit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+bool isHexDigit(char c) { return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+// Dotted quad: exactly four decimal parts 0..255 without leading zeros.
+bool isIpv4(std::string_view s) {
+  int parts = 0;
+  size_t i = 0;
+  while (true) {
+    const size_t start = i;
+    int value = 0;
+    while (i < s.size() && i - start < 3 && isDigit(s[i])) {
+      value = value * 10 + (s[i] - '0');
+      ++i;
+    }
+    const size_t len = i - start;
+    if (len == 0 || value > 255 || (len > 1 && s[start] == '0')) return false;
+    ++parts;
+    if (i == s.size()) return parts == 4;
+    if (s[i] != '.' || parts == 4) return false;
+    ++i;
+  }
+}
+
+// Colon-separated groups of 1..4 hex digits; an empty view has no groups. With v4Tail
+// the last group may be a dotted quad, which counts as two groups.
+bool hexGroups(std::string_view s, bool v4Tail, int& groups) {
+  groups = 0;
+  if (s.empty()) return true;
+  size_t start = 0;
+  while (true) {
+    const size_t colon = s.find(':', start);
+    const bool last = colon == std::string_view::npos;
+    const std::string_view group = s.substr(start, last ? std::string_view::npos : colon - start);
+    if (last && v4Tail && group.find('.') != std::string_view::npos) {
+      if (!isIpv4(group)) return false;
+      groups += 2;
+      return true;
+    }
+    if (group.empty() || group.size() > 4) return false;
+    for (char c : group) {
+      if (!isHexDigit(c)) return false;
+    }
+    ++groups;
+    if (last) return true;
+    start = colon + 1;
+  }
+}
+
+}  // namespace
+
+bool isIpLiteral(std::string_view s) {
+  if (isIpv4(s)) return true;
+  if (s.find(':') == std::string_view::npos) return false;
+  const size_t gap = s.find("::");
+  int left = 0;
+  int right = 0;
+  if (gap == std::string_view::npos) return hexGroups(s, true, left) && left == 8;
+  if (s.find("::", gap + 1) != std::string_view::npos) return false;
+  return hexGroups(s.substr(0, gap), false, left) && hexGroups(s.substr(gap + 2), true, right) &&
+         left + right <= 7;
+}
+
+bool isHostName(std::string_view s) {
+  if (isIpLiteral(s)) return true;
+  if (s.empty() || s.size() > 253) return false;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = s.find('.', start);
+    const size_t end = dot == std::string_view::npos ? s.size() : dot;
+    const size_t len = end - start;
+    if (len == 0 || len > 63 || s[start] == '-' || s[end - 1] == '-') return false;
+    for (size_t i = start; i < end; ++i) {
+      const char c = s[i];
+      const bool ok = isAsciiAlnum(c) || c == '-' || c == '_';
+      if (!ok) return false;
+    }
+    if (dot == std::string_view::npos) return true;
+    start = dot + 1;
+  }
+}
+
+// --------------------------------------------------------------- validation ----
+
+namespace {
+
+struct Failure {
+  ValidationError error;
+};
+
+[[noreturn]] void fail(std::string path, std::string message) {
+  throw Failure{ValidationError{std::move(path), std::move(message)}};
+}
+
+std::string member(const std::string& base, std::string_view name) {
+  std::string s = base;
+  if (!s.empty()) s += '.';
+  s.append(name.data(), name.size());
+  return s;
+}
+
+std::string element(const std::string& base, size_t index) {
+  return base + "[" + std::to_string(index) + "]";
+}
+
+std::string quoted(const std::string& s) { return "“" + s + "”"; }
+
+// A JSON object being read, with its document path.
+struct Obj {
+  const Json& j;
+  std::string path;
+
+  std::string at(std::string_view name) const { return member(path, name); }
+
+  const Json& req(const char* name) const {
+    auto it = j.find(name);
+    if (it == j.end()) fail(at(name), "缺少必填字段");
+    return *it;
+  }
+
+  // Absent and null both read as "not set".
+  const Json* opt(const char* name) const {
+    auto it = j.find(name);
+    return it == j.end() || it->is_null() ? nullptr : &*it;
+  }
+
+  void allow(std::initializer_list<std::string_view> names) const {
+    for (auto it = j.begin(); it != j.end(); ++it) {
+      if (std::find(names.begin(), names.end(), std::string_view(it.key())) == names.end()) {
+        fail(at(it.key()), "未知字段");
+      }
+    }
+  }
+};
+
+Obj asObject(const Json& j, const std::string& path) {
+  if (!j.is_object()) fail(path, "应为对象");
+  return Obj{j, path};
+}
+
+const std::string& readString(const Json& j, const std::string& path) {
+  if (!j.is_string()) fail(path, "应为字符串");
+  const std::string& s = j.get_ref<const std::string&>();
+  if (!str::isValidUtf8(s)) fail(path, "不是有效的 UTF-8 文本");
+  return s;
+}
+
+// Integers only: 1.0, "1" and true are rejected.
+int64_t readInt(const Json& j, const std::string& path, int64_t lo, int64_t hi) {
+  if (!j.is_number_integer()) fail(path, "应为整数");
+  bool inRange = false;
+  int64_t v = 0;
+  if (j.is_number_unsigned()) {
+    const uint64_t u = j.get<uint64_t>();
+    inRange = hi >= 0 && u <= static_cast<uint64_t>(hi) && static_cast<int64_t>(u) >= lo;
+    if (inRange) v = static_cast<int64_t>(u);
+  } else {
+    v = j.get<int64_t>();
+    inRange = v >= lo && v <= hi;
+  }
+  if (!inRange) fail(path, "应在 " + std::to_string(lo) + " 到 " + std::to_string(hi) + " 之间");
+  return v;
+}
+
+int64_t intMember(const Obj& o, const char* name, int64_t lo, int64_t hi) {
+  return readInt(o.req(name), o.at(name), lo, hi);
+}
+
+void checkId(const std::string& s, const std::string& path) {
+  if (s.empty()) fail(path, "不能为空");
+  if (str::utf8Length(s) > 128) fail(path, "不能超过 128 个字符");
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7F) fail(path, "不能包含控制字符");
+    if (c == '/') fail(path, "不能包含字符 /");
+  }
+}
+
+std::string readId(const Obj& o, const char* name) {
+  const std::string path = o.at(name);
+  std::string s = readString(o.req(name), path);
+  checkId(s, path);
+  return s;
+}
+
+std::string readName(const Json& j, const std::string& path) {
+  std::string s = readString(j, path);
+  if (str::utf8Length(s) > 200) fail(path, "不能超过 200 个字符");
+  return s;
+}
+
+template <typename E>
+struct Choice {
+  const char* text;
+  E value;
+};
+
+template <typename E, size_t N>
+E readChoice(const Obj& o, const char* name, const Choice<E> (&choices)[N], const char* expected) {
+  const Json& j = o.req(name);
+  if (j.is_string()) {
+    const std::string& s = j.get_ref<const std::string&>();
+    for (const Choice<E>& c : choices) {
+      if (s == c.text) return c.value;
+    }
+  }
+  fail(o.at(name), std::string("应为 ") + expected);
+}
+
+constexpr Choice<Parity> kParities[] = {{"none", Parity::None},
+                                        {"odd", Parity::Odd},
+                                        {"even", Parity::Even},
+                                        {"mark", Parity::Mark},
+                                        {"space", Parity::Space}};
+constexpr Choice<FlowControl> kFlows[] = {
+    {"none", FlowControl::None}, {"hardware", FlowControl::Hardware}, {"software", FlowControl::Software}};
+constexpr Choice<PresetEncoding> kEncodings[] = {
+    {"hex", PresetEncoding::Hex}, {"base64", PresetEncoding::Base64}, {"text", PresetEncoding::Text}};
+constexpr Choice<FilterDirection> kDirections[] = {
+    {"rx", FilterDirection::Rx}, {"tx", FilterDirection::Tx}, {"both", FilterDirection::Both}};
+constexpr Choice<ParserProtocol> kProtocols[] = {{"modbusRtu", ParserProtocol::ModbusRtu},
+                                                 {"modbusTcp", ParserProtocol::ModbusTcp}};
+
+// Optional channel reference: absent or null means "not bound". "" is rejected so that a
+// typo does not silently unbind; existence is checked later in crossCheck().
+std::string optionalRef(const Obj& o, const char* name) {
+  const Json* j = o.opt(name);
+  if (j == nullptr) return {};
+  std::string s = readString(*j, o.at(name));
+  if (s.empty()) fail(o.at(name), "不能为空字符串；不绑定通道时请省略该字段或设为 null");
+  return s;
+}
+
+// ----------------------------------------------------------------- settings ----
+
+bool isComPortName(const std::string& s) {
+  if (s.size() < 4 || s.size() > 7 || s.compare(0, 3, "COM") != 0) return false;
+  if (s[3] < '1' || s[3] > '9') return false;
+  for (size_t i = 4; i < s.size(); ++i) {
+    if (!isDigit(s[i])) return false;
+  }
+  return true;
+}
+
+std::string readHost(const Json& j, const std::string& path) {
+  std::string s = readString(j, path);
+  if (s.empty()) fail(path, "不能为空");
+  if (s.size() > 253) fail(path, "不能超过 253 个字符");
+  if (!isHostName(s)) fail(path, "不是有效的主机名或 IP 地址");
+  return s;
+}
+
+std::string readIp(const Obj& o, const char* name) {
+  const std::string path = o.at(name);
+  std::string s = readString(o.req(name), path);
+  if (!isIpLiteral(s)) fail(path, "应为 IP 地址，如 127.0.0.1、0.0.0.0 或 ::");
+  return s;
+}
+
+SerialSettings parseSerial(const Obj& o) {
+  o.allow({"portName", "baudRate", "dataBits", "parity", "stopBits", "flowControl"});
+  SerialSettings s;
+  s.portName = readString(o.req("portName"), o.at("portName"));
+  if (!isComPortName(s.portName)) fail(o.at("portName"), "应为 COM1 到 COM9999（大写 COM，数字不以 0 开头）");
+  s.baudRate = static_cast<uint32_t>(intMember(o, "baudRate", 1, 2147483647));
+  s.dataBits = static_cast<int>(intMember(o, "dataBits", 5, 8));
+  s.parity = readChoice(o, "parity", kParities, "none、odd、even、mark 或 space");
+  const Json& stop = o.req("stopBits");
+  const double sb = stop.is_number() ? stop.get<double>() : 0.0;
+  if (sb == 1.0) {
+    s.stopBits = StopBits::One;
+  } else if (sb == 1.5) {
+    s.stopBits = StopBits::OnePointFive;
+  } else if (sb == 2.0) {
+    s.stopBits = StopBits::Two;
+  } else {
+    fail(o.at("stopBits"), "应为数字 1、1.5 或 2");
+  }
+  s.flowControl = readChoice(o, "flowControl", kFlows, "none、hardware 或 software");
+  if (s.dataBits == 5 && s.stopBits == StopBits::Two) fail(o.at("stopBits"), "5 位数据位不能使用 2 位停止位");
+  if (s.dataBits > 5 && s.stopBits == StopBits::OnePointFive) {
+    fail(o.at("stopBits"), "1.5 位停止位只能用于 5 位数据位");
+  }
+  return s;
+}
+
+TcpClientSettings parseTcpClient(const Obj& o) {
+  o.allow({"host", "port", "connectTimeoutMs"});
+  TcpClientSettings s;
+  s.host = readHost(o.req("host"), o.at("host"));
+  s.port = static_cast<uint16_t>(intMember(o, "port", 1, 65535));
+  s.connectTimeoutMs = static_cast<uint32_t>(intMember(o, "connectTimeoutMs", 1, 60000));
+  return s;
+}
+
+TcpServerSettings parseTcpServer(const Obj& o) {
+  o.allow({"localAddress", "localPort"});
+  TcpServerSettings s;
+  s.localAddress = readIp(o, "localAddress");
+  s.localPort = static_cast<uint16_t>(intMember(o, "localPort", 0, 65535));
+  return s;
+}
+
+UdpSettings parseUdp(const Obj& o) {
+  o.allow({"localAddress", "localPort", "remoteAddress", "remotePort"});
+  UdpSettings s;
+  s.localAddress = readIp(o, "localAddress");
+  s.localPort = static_cast<uint16_t>(intMember(o, "localPort", 0, 65535));
+  bool hasAddress = false;
+  bool hasPort = false;
+  if (const Json* a = o.opt("remoteAddress")) {
+    if (!readString(*a, o.at("remoteAddress")).empty()) {
+      s.remoteAddress = readHost(*a, o.at("remoteAddress"));
+      hasAddress = true;
+    }
+  }
+  if (const Json* port = o.opt("remotePort")) {
+    s.remotePort = static_cast<uint16_t>(readInt(*port, o.at("remotePort"), 1, 65535));
+    hasPort = true;
+  }
+  if (hasAddress && !hasPort) fail(o.at("remotePort"), "设置远端地址时必须同时设置远端端口");
+  if (hasPort && !hasAddress) fail(o.at("remoteAddress"), "设置远端端口时必须同时设置远端地址");
+  return s;
+}
+
+JLinkRttSettings parseJLinkRtt(const Obj& o) {
+  JLinkRttSettings s;
+  s.mode = readString(o.req("mode"), o.at("mode"));
+  if (s.mode == "bridge") {
+    o.allow({"mode", "host", "port", "connectTimeoutMs"});
+    s.host = readHost(o.req("host"), o.at("host"));
+    s.port = static_cast<uint16_t>(intMember(o, "port", 1, 65535));
+  } else if (s.mode == "usb") {
+    o.allow({"mode", "device", "interface", "speedKHz", "serialNumber", "connectTimeoutMs"});
+    s.device = readString(o.req("device"), o.at("device"));
+    const auto isDeviceChar = [](char c) { return isAsciiAlnum(c) || c == '_' || c == '.' || c == '+' || c == '-'; };
+    if (s.device.empty() || s.device.size() > 128 || !isAsciiAlnum(s.device.front()) ||
+        !std::all_of(s.device.begin(), s.device.end(), isDeviceChar)) {
+      fail(o.at("device"), "应为 1–128 个字符的 SEGGER 芯片型号，以字母或数字开头，只可含英文字母、数字、_、.、+、-");
+    }
+    s.targetInterface = readString(o.req("interface"), o.at("interface"));
+    if (s.targetInterface != "SWD" && s.targetInterface != "JTAG") fail(o.at("interface"), "应为 SWD 或 JTAG");
+    s.speedKHz = static_cast<uint32_t>(intMember(o, "speedKHz", 1, 100000));
+    if (auto it = o.j.find("serialNumber"); it != o.j.end()) {
+      s.serialNumber = readString(*it, o.at("serialNumber"));
+      // Equal-length decimal strings compare by numeric value. Keep leading zeroes in the file.
+      const std::string& n = s.serialNumber;
+      if (n.empty() || n.size() > 10 || !std::all_of(n.begin(), n.end(), isDigit) ||
+          n.find_first_not_of('0') == std::string::npos || (n.size() == 10 && n > "4294967295")) {
+        fail(o.at("serialNumber"), "应为 1–10 位十进制数字字符串，数值在 1 到 4294967295 之间");
+      }
+    }
+  } else {
+    fail(o.at("mode"), "应为 usb 或 bridge");
+  }
+  s.connectTimeoutMs = static_cast<uint32_t>(intMember(o, "connectTimeoutMs", 1, 60000));
+  return s;
+}
+
+ChannelSettings parseSettings(ChannelType type, const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  switch (type) {
+    case ChannelType::Serial: return parseSerial(o);
+    case ChannelType::TcpClient: return parseTcpClient(o);
+    case ChannelType::TcpServer: return parseTcpServer(o);
+    case ChannelType::Udp: return parseUdp(o);
+    case ChannelType::JLinkRtt: return parseJLinkRtt(o);
+  }
+  fail(path, "未知的通道类型");
+}
+
+// ----------------------------------------------------------------- entities ----
+
+void parseChannelFields(const Obj& o, bool withId, Channel& c) {
+  if (withId) {
+    o.allow({"id", "displayName", "type", "settings"});
+    c.id = readId(o, "id");
+  } else {
+    // API bodies also carry expectedRevision; the engine checks it, so it is skipped here.
+    o.allow({"displayName", "type", "settings", "expectedRevision"});
+  }
+  c.displayName = readName(o.req("displayName"), o.at("displayName"));
+  const Json& t = o.req("type");
+  const std::optional<ChannelType> type =
+      t.is_string() ? channelTypeFromString(t.get_ref<const std::string&>()) : std::nullopt;
+  if (!type) fail(o.at("type"), "应为 serial、tcpClient、tcpServer、udp 或 jlinkRtt");
+  c.settings = parseSettings(*type, o.req("settings"), o.at("settings"));
+}
+
+Channel parseChannel(const Json& j, const std::string& path) {
+  Channel c;
+  parseChannelFields(asObject(j, path), true, c);
+  return c;
+}
+
+void checkPresetData(const Preset& p, const std::string& path) {
+  size_t size = p.data.size();  // text: sent as its UTF-8 bytes
+  std::string error;
+  if (p.encoding == PresetEncoding::Hex) {
+    const auto decoded = bytes::parseHex(p.data, &error);
+    if (!decoded) fail(path, "无法按 Hex 解码：" + error);
+    size = decoded->size();
+  } else if (p.encoding == PresetEncoding::Base64) {
+    const auto decoded = bytes::parseBase64(p.data, &error);
+    if (!decoded) fail(path, "无法按 Base64 解码：" + error);
+    size = decoded->size();
+  }
+  if (size > kMaxPresetBytes) {
+    fail(path, "解码后为 " + std::to_string(size) + " 字节，超过 1 MiB（1048576 字节）上限");
+  }
+}
+
+Preset parsePreset(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"id", "name", "encoding", "data", "channelId"});
+  Preset p;
+  p.id = readId(o, "id");
+  p.name = readName(o.req("name"), o.at("name"));
+  p.encoding = readChoice(o, "encoding", kEncodings, "hex、base64 或 text");
+  p.data = readString(o.req("data"), o.at("data"));
+  checkPresetData(p, o.at("data"));
+  p.channelId = optionalRef(o, "channelId");
+  return p;
+}
+
+Filter parseFilter(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"id", "name", "direction", "channelId"});
+  Filter f;
+  f.id = readId(o, "id");
+  f.name = readName(o.req("name"), o.at("name"));
+  f.direction = readChoice(o, "direction", kDirections, "rx、tx 或 both");
+  f.channelId = optionalRef(o, "channelId");
+  return f;
+}
+
+Parser parseParser(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"id", "channelId", "protocol"});
+  Parser p;
+  p.id = readId(o, "id");
+  p.channelId = readString(o.req("channelId"), o.at("channelId"));
+  if (p.channelId.empty()) fail(o.at("channelId"), "不能为空");
+  p.protocol = readChoice(o, "protocol", kProtocols, "modbusRtu 或 modbusTcp");
+  return p;
+}
+
+UiState parseUiState(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"selectedChannelId"});
+  UiState u;
+  u.selectedChannelId = optionalRef(o, "selectedChannelId");
+  return u;
+}
+
+template <typename T>
+std::vector<T> parseList(const Json& j, const std::string& path, T (*parseItem)(const Json&, const std::string&)) {
+  if (!j.is_array()) fail(path, "应为数组");
+  std::vector<T> items;
+  items.reserve(j.size());
+  for (size_t i = 0; i < j.size(); ++i) items.push_back(parseItem(j[i], element(path, i)));
+  return items;
+}
+
+// ------------------------------------------------------------- cross checks ----
+
+template <typename T>
+void checkUniqueIds(const std::vector<T>& items, const char* list) {
+  std::unordered_set<std::string_view> seen;
+  seen.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (!seen.insert(items[i].id).second) {
+      fail(member(element(list, i), "id"), "ID " + quoted(items[i].id) + " 重复");
+    }
+  }
+}
+
+void crossCheck(const Project& p) {
+  checkUniqueIds(p.channels, "channels");
+  checkUniqueIds(p.presets, "presets");
+  checkUniqueIds(p.filters, "filters");
+  checkUniqueIds(p.parsers, "parsers");
+
+  std::unordered_map<std::string_view, const Channel*> channels;
+  channels.reserve(p.channels.size());
+  for (const Channel& c : p.channels) channels.emplace(c.id, &c);
+  auto requireChannel = [&](const std::string& id, const std::string& path) -> const Channel* {
+    auto it = channels.find(id);
+    if (it == channels.end()) fail(path, "通道 " + quoted(id) + " 不存在");
+    return it->second;
+  };
+
+  for (size_t i = 0; i < p.presets.size(); ++i) {
+    const std::string& id = p.presets[i].channelId;
+    if (!id.empty()) requireChannel(id, member(element("presets", i), "channelId"));
+  }
+  for (size_t i = 0; i < p.filters.size(); ++i) {
+    const std::string& id = p.filters[i].channelId;
+    if (!id.empty()) requireChannel(id, member(element("filters", i), "channelId"));
+  }
+  std::unordered_map<std::string_view, const Parser*> parserOf;
+  for (size_t i = 0; i < p.parsers.size(); ++i) {
+    const Parser& parser = p.parsers[i];
+    const std::string base = element("parsers", i);
+    const Channel* c = requireChannel(parser.channelId, member(base, "channelId"));
+    if (parser.protocol == ParserProtocol::ModbusRtu) {
+      const auto* serial = std::get_if<SerialSettings>(&c->settings);
+      if (serial == nullptr || serial->dataBits != 8) {
+        fail(member(base, "protocol"), "modbusRtu 只能绑定 8 位数据位的串口通道");
+      }
+    } else if (c->type() != ChannelType::TcpClient && c->type() != ChannelType::TcpServer) {
+      fail(member(base, "protocol"), "modbusTcp 只能绑定 TCP 客户端或 TCP 服务器通道");
+    }
+    const auto [it, inserted] = parserOf.emplace(parser.channelId, &parser);
+    if (!inserted) {
+      fail(member(base, "channelId"), "通道 " + quoted(parser.channelId) + " 已绑定解析 " + quoted(it->second->id) +
+                                          "，每个通道最多一个解析");
+    }
+  }
+  if (!p.uiState.selectedChannelId.empty()) requireChannel(p.uiState.selectedChannelId, "uiState.selectedChannelId");
+}
+
+}  // namespace
+
+// ------------------------------------------------------------ public parsing ----
+
+std::optional<ValidationError> parseProject(const Json& doc, Project& out) {
+  try {
+    if (!doc.is_object()) fail("", "工程文件应为 JSON 对象");
+    const Obj o{doc, ""};
+    // The version comes first so that a newer file reports its version, not the
+    // members this program does not know.
+    const Json& version = o.req("schemaVersion");
+    if (!version.is_number_integer()) fail("schemaVersion", "应为整数 1");
+    const bool isOne =
+        version.is_number_unsigned() ? version.get<uint64_t>() == 1 : version.get<int64_t>() == 1;
+    if (!isOne) fail("schemaVersion", "不支持的工程版本 " + version.dump() + "，本程序只支持版本 1");
+    o.allow({"schemaVersion", "projectId", "projectName", "channels", "presets", "filters", "parsers", "uiState"});
+
+    Project p;
+    p.projectId = readId(o, "projectId");
+    // A missing projectName (older v1 files) becomes ""; null is a type error.
+    if (auto name = doc.find("projectName"); name != doc.end()) p.projectName = readName(*name, "projectName");
+    p.channels = parseList(o.req("channels"), "channels", parseChannel);
+    p.presets = parseList(o.req("presets"), "presets", parsePreset);
+    p.filters = parseList(o.req("filters"), "filters", parseFilter);
+    p.parsers = parseList(o.req("parsers"), "parsers", parseParser);
+    p.uiState = parseUiState(o.req("uiState"), "uiState");
+    crossCheck(p);
+    out = std::move(p);
+    return std::nullopt;
+  } catch (const Failure& f) {
+    return f.error;
+  }
+}
+
+// ------------------------------------------------------------ serialization ----
+
+Json toJson(const ChannelSettings& s) {
+  Json j = Json::object();
+  if (const auto* serial = std::get_if<SerialSettings>(&s)) {
+    j["portName"] = serial->portName;
+    j["baudRate"] = serial->baudRate;
+    j["dataBits"] = serial->dataBits;
+    j["parity"] = toString(serial->parity);
+    if (serial->stopBits == StopBits::OnePointFive) {
+      j["stopBits"] = 1.5;
+    } else {
+      j["stopBits"] = serial->stopBits == StopBits::Two ? 2 : 1;
+    }
+    j["flowControl"] = toString(serial->flowControl);
+  } else if (const auto* client = std::get_if<TcpClientSettings>(&s)) {
+    j["host"] = client->host;
+    j["port"] = client->port;
+    j["connectTimeoutMs"] = client->connectTimeoutMs;
+  } else if (const auto* server = std::get_if<TcpServerSettings>(&s)) {
+    j["localAddress"] = server->localAddress;
+    j["localPort"] = server->localPort;
+  } else if (const auto* udp = std::get_if<UdpSettings>(&s)) {
+    j["localAddress"] = udp->localAddress;
+    j["localPort"] = udp->localPort;
+    if (udp->hasRemote()) {
+      j["remoteAddress"] = udp->remoteAddress;
+      j["remotePort"] = udp->remotePort;
+    }
+  } else if (const auto* rtt = std::get_if<JLinkRttSettings>(&s)) {
+    j["mode"] = rtt->mode;
+    if (rtt->mode == "bridge") {
+      j["host"] = rtt->host;
+      j["port"] = rtt->port;
+    } else {
+      j["device"] = rtt->device;
+      j["interface"] = rtt->targetInterface;
+      j["speedKHz"] = rtt->speedKHz;
+      if (!rtt->serialNumber.empty()) j["serialNumber"] = rtt->serialNumber;
+    }
+    j["connectTimeoutMs"] = rtt->connectTimeoutMs;
+  }
+  return j;
+}
+
+Json toJson(const Channel& c) {
+  Json j = Json::object();
+  j["id"] = c.id;
+  j["displayName"] = c.displayName;
+  j["type"] = toString(c.type());
+  j["settings"] = toJson(c.settings);
+  return j;
+}
+
+Json toJson(const Project& p) {
+  Json j = Json::object();
+  j["schemaVersion"] = kSchemaVersion;
+  j["projectId"] = p.projectId;
+  j["projectName"] = p.projectName;
+  Json channels = Json::array();
+  for (const Channel& c : p.channels) channels.push_back(toJson(c));
+  j["channels"] = std::move(channels);
+  Json presets = Json::array();
+  for (const Preset& x : p.presets) {
+    Json e = Json::object();
+    e["id"] = x.id;
+    e["name"] = x.name;
+    e["encoding"] = toString(x.encoding);
+    e["data"] = x.data;
+    if (!x.channelId.empty()) e["channelId"] = x.channelId;
+    presets.push_back(std::move(e));
+  }
+  j["presets"] = std::move(presets);
+  Json filters = Json::array();
+  for (const Filter& x : p.filters) {
+    Json e = Json::object();
+    e["id"] = x.id;
+    e["name"] = x.name;
+    e["direction"] = toString(x.direction);
+    if (!x.channelId.empty()) e["channelId"] = x.channelId;
+    filters.push_back(std::move(e));
+  }
+  j["filters"] = std::move(filters);
+  Json parsers = Json::array();
+  for (const Parser& x : p.parsers) {
+    Json e = Json::object();
+    e["id"] = x.id;
+    e["channelId"] = x.channelId;
+    e["protocol"] = toString(x.protocol);
+    parsers.push_back(std::move(e));
+  }
+  j["parsers"] = std::move(parsers);
+  Json ui = Json::object();
+  if (!p.uiState.selectedChannelId.empty()) ui["selectedChannelId"] = p.uiState.selectedChannelId;
+  j["uiState"] = std::move(ui);
+  return j;
+}
+
+// ---------------------------------------------------------------- API helpers ----
+
+std::optional<ValidationError> parseChannelDefinition(const Json& body, Channel& out) {
+  try {
+    if (!body.is_object()) fail("", "请求体应为 JSON 对象");
+    Channel c;
+    parseChannelFields(Obj{body, ""}, false, c);
+    out.displayName = std::move(c.displayName);
+    out.settings = std::move(c.settings);
+    return std::nullopt;
+  } catch (const Failure& f) {
+    return f.error;
+  }
+}
+
+std::optional<ValidationError> applySettingsUpdate(const Json& body, Project& p) {
+  try {
+    if (!body.is_object()) fail("", "请求体应为 JSON 对象");
+    const Obj o{body, ""};
+    o.allow({"projectName", "presets", "filters", "parsers", "uiState", "expectedRevision"});
+    Project next = p;
+    bool any = false;
+    if (auto it = body.find("projectName"); it != body.end()) {
+      next.projectName = readName(*it, "projectName");
+      any = true;
+    }
+    if (auto it = body.find("presets"); it != body.end()) {
+      next.presets = parseList(*it, "presets", parsePreset);
+      any = true;
+    }
+    if (auto it = body.find("filters"); it != body.end()) {
+      next.filters = parseList(*it, "filters", parseFilter);
+      any = true;
+    }
+    if (auto it = body.find("parsers"); it != body.end()) {
+      next.parsers = parseList(*it, "parsers", parseParser);
+      any = true;
+    }
+    if (auto it = body.find("uiState"); it != body.end()) {
+      next.uiState = parseUiState(*it, "uiState");
+      any = true;
+    }
+    if (!any) fail("", "至少需要 projectName、presets、filters、parsers、uiState 中的一项");
+    crossCheck(next);
+    p = std::move(next);
+    return std::nullopt;
+  } catch (const Failure& f) {
+    return f.error;
+  }
+}
+
+std::optional<ValidationError> validate(const Project& p) {
+  try {
+    crossCheck(p);
+    return std::nullopt;
+  } catch (const Failure& f) {
+    return f.error;
+  }
+}
+
+void removeChannel(Project& p, std::string_view channelId) {
+  const std::string id(channelId);  // the view may point into the channel being erased
+  auto it = std::find_if(p.channels.begin(), p.channels.end(), [&](const Channel& c) { return c.id == id; });
+  if (it == p.channels.end()) return;
+  p.channels.erase(it);
+  for (Preset& x : p.presets) {
+    if (x.channelId == id) x.channelId.clear();
+  }
+  for (Filter& x : p.filters) {
+    if (x.channelId == id) x.channelId.clear();
+  }
+  p.parsers.erase(std::remove_if(p.parsers.begin(), p.parsers.end(), [&](const Parser& x) { return x.channelId == id; }),
+                  p.parsers.end());
+  if (p.uiState.selectedChannelId == id) p.uiState.selectedChannelId.clear();
+}
+
+}  // namespace edt::project

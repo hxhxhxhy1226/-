@@ -1,0 +1,5 @@
+#pragma once
+
+#define EDT_VERSION_STRING "@PROJECT_VERSION@"
+#define EDT_PRODUCT_NAME "嵌入式多协议调试终端"
+#define EDT_PRODUCT_NAME_W L"嵌入式多协议调试终端"

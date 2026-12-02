@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>嵌入式调试终端</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div id="banner" class="banner" role="alert" hidden></div>
+<div class="app">
+<div id="drawer-backdrop" class="drawer-backdrop"></div>
+<aside id="drawer" class="drawer" aria-label="导航和通道">
+  <nav class="nav" aria-label="功能" data-keep>
+    <div class="drawer-head">
+      <span class="brand">嵌入式调试终端</span>
+      <button type="button" id="btn-drawer-close" class="drawer-close">关闭菜单</button>
+    </div>
+    <ul class="nav-list">
+      <li><button type="button" id="nav-terminal" aria-current="page"><span class="ico" aria-hidden="true">▤</span>终端</button></li>
+      <li><button type="button" id="nav-modbus"><span class="ico" aria-hidden="true">⇄</span>Modbus</button></li>
+      <li><button type="button" id="nav-analysis"><span class="ico" aria-hidden="true">∑</span>数据分析</button></li>
+      <li><button type="button" id="nav-settings"><span class="ico" aria-hidden="true">⚙︎</span>设置</button></li>
+    </ul>
+  </nav>
+  <section class="picker" aria-labelledby="picker-title">
+    <div class="picker-head">
+      <h2 id="picker-title">通道</h2>
+      <button type="button" id="btn-add-channel" class="small">＋ 添加通道</button>
+    </div>
+    <ul id="channel-list" class="channel-list" aria-label="通道列表"></ul>
+    <div id="channel-empty" class="empty" hidden>
+      <p>还没有通道。插上串口后可刷新扫描，或点“添加通道”配置串口、J-Link RTT、TCP 或 UDP。</p>
+      <div class="row-actions">
+        <button type="button" id="btn-refresh-ports">刷新串口</button>
+        <button type="button" id="btn-add-channel-empty" class="primary">添加通道</button>
+      </div>
+      <p id="port-note" class="hint" aria-live="polite"></p>
+      <ul id="port-list" class="port-list" aria-label="发现的串口"></ul>
+    </div>
+  </section>
+</aside>
+<main id="main" class="main">
+  <header id="statusbar" class="statusbar">
+    <button type="button" id="btn-menu" class="menu-btn" aria-expanded="false" aria-controls="drawer" data-keep><span aria-hidden="true">☰</span> 菜单</button>
+    <div class="st-main">
+      <div class="st-title">
+        <h1 id="st-name" class="st-name">（未选择通道）</h1>
+        <span id="st-summary" class="st-summary">在通道栏选择或添加通道</span>
+      </div>
+      <div class="st-line">
+        <span id="st-state" class="st-state" hidden><span id="st-icon" class="ico" aria-hidden="true">○</span> <span id="st-text">已停止</span></span>
+        <span id="st-endpoint" class="st-endpoint mono" hidden></span>
+        <span id="st-counters" class="st-counters mono" hidden></span>
+        <span id="sync-note" class="sync-note" aria-live="polite" hidden></span>
+      </div>
+      <p id="st-reason" class="st-reason" hidden></p>
+    </div>
+    <div class="st-actions">
+      <label id="peer-wrap" class="fld-inline" hidden>对端 <select id="peer-select"><option value="">无客户端</option></select></label>
+      <button type="button" id="btn-primary" class="primary" aria-describedby="primary-reason" hidden>打开</button>
+      <button type="button" id="btn-edit" hidden>编辑</button>
+      <button type="button" id="btn-delete" hidden>删除</button>
+    </div>
+    <p id="primary-reason" class="reason-line" hidden></p>
+    <p id="action-note" class="action-note" aria-live="polite"></p>
+  </header>
+
+  <section id="view-terminal" class="view view-terminal" aria-labelledby="h-terminal">
+    <div class="toolbar" data-keep>
+      <h2 id="h-terminal" class="view-title" tabindex="-1">终端</h2>
+      <label class="fld-inline">通道 <select id="filter-channel"><option value="">全部通道</option></select></label>
+      <label class="fld-inline">方向 <select id="filter-dir"><option value="">全部方向</option><option value="rx">接收 RX</option><option value="tx">发送 TX</option></select></label>
+      <fieldset class="seg">
+        <legend class="sr-only">报文显示方式</legend>
+        <label title="RTT 按 UTF-8 显示，其他通道按 Hex 显示"><input type="radio" name="term-view" value="auto" checked aria-label="自动，RTT 显示文本，其他通道显示 Hex"> 自动</label>
+        <label><input type="radio" name="term-view" value="hex"> Hex</label>
+        <label><input type="radio" name="term-view" value="text"> 文本 UTF-8</label>
+      </fieldset>
+      <label class="fld-inline"><span class="sr-only">搜索报文</span><input id="filter-search" class="search-input" type="search" placeholder="搜索日志…" autocomplete="off" spellcheck="false" aria-label="搜索报文"></label>
+      <span class="spacer"></span>
+      <button type="button" id="btn-pause" aria-pressed="false">暂停滚动</button>
+      <button type="button" id="btn-clear">清屏</button>
+    </div>
+    <p id="evicted-note" class="notice-line" hidden></p>
+    <p id="pause-note" class="notice-line" hidden></p>
+    <div id="msglist" class="msglist" tabindex="0" role="log" aria-live="off" aria-label="报文"></div>
+    <section class="sendbar" aria-labelledby="h-send">
+      <h3 id="h-send" class="sr-only">发送</h3>
+      <div class="send-opts">
+        <fieldset class="seg">
+          <legend class="sr-only">发送编码</legend>
+          <label><input type="radio" name="send-enc" value="hex" checked> Hex</label>
+          <label><input type="radio" name="send-enc" value="text"> 文本 UTF-8</label>
+          <label><input type="radio" name="send-enc" value="base64"> Base64</label>
+        </fieldset>
+        <label class="fld-inline">换行 <select id="send-newline"><option value="">无换行</option><option value="crlf">CRLF \r\n</option><option value="lf">LF \n</option><option value="cr">CR \r</option></select></label>
+        <label class="fld-inline">预设 <select id="send-preset"><option value="">（无预设）</option></select></label>
+      </div>
+      <div class="send-row">
+        <label class="sr-only" for="send-data">发送内容</label>
+        <textarea id="send-data" class="mono" rows="2" spellcheck="false" autocomplete="off" placeholder="Hex 字节，例如 01 03 00 00 00 02"></textarea>
+        <button type="button" id="send-btn" class="primary" aria-describedby="send-reason">发送</button>
+      </div>
+      <p id="send-reason" class="reason-line" hidden></p>
+      <p id="send-preview" class="preview mono"></p>
+      <p id="send-result" class="result-line" aria-live="polite"></p>
+    </section>
+  </section>
+
+  <section id="view-modbus" class="view" aria-labelledby="h-modbus" hidden>
+    <div class="view-head">
+      <h2 id="h-modbus" class="view-title" tabindex="-1">Modbus</h2>
+      <p id="mb-target" class="sub"></p>
+    </div>
+    <div class="cols">
+      <section class="panel" aria-labelledby="h-mb-req">
+        <h3 id="h-mb-req">主站请求</h3>
+        <form id="form-mb" class="form-grid" novalidate>
+          <div class="fld">
+            <label for="mb-fc">功能码</label>
+            <select id="mb-fc">
+              <option value="1">01 读线圈</option>
+              <option value="2">02 读离散输入</option>
+              <option value="3" selected>03 读保持寄存器</option>
+              <option value="4">04 读输入寄存器</option>
+              <option value="5">05 写单个线圈</option>
+              <option value="6">06 写单个寄存器</option>
+              <option value="15">0F 写多个线圈</option>
+              <option value="16">10 写多个寄存器</option>
+            </select>
+          </div>
+          <div class="fld">
+            <label for="mb-unit">站号 / Unit ID</label>
+            <input id="mb-unit" class="mono" inputmode="numeric" autocomplete="off" value="1" aria-describedby="mb-unit-hint">
+            <span id="mb-unit-hint" class="hint"></span>
+          </div>
+          <div class="fld">
+            <label for="mb-addr">起始地址</label>
+            <input id="mb-addr" class="mono" inputmode="numeric" autocomplete="off" value="0" aria-describedby="mb-addr-hint">
+            <span id="mb-addr-hint" class="hint">协议地址从 0 开始，可写 0x 前缀；不做 4xxxx 换算（40001 就是地址 40001）</span>
+          </div>
+          <div class="fld" id="mb-row-qty">
+            <label for="mb-qty">数量</label>
+            <input id="mb-qty" class="mono" inputmode="numeric" autocomplete="off" value="2">
+          </div>
+          <div class="fld" id="mb-row-coil" hidden>
+            <label for="mb-coil">线圈值</label>
+            <select id="mb-coil"><option value="on">ON（FF00）</option><option value="off">OFF（0000）</option></select>
+          </div>
+          <div class="fld" id="mb-row-value" hidden>
+            <label for="mb-value">数值</label>
+            <input id="mb-value" class="mono" inputmode="numeric" autocomplete="off" value="0" aria-describedby="mb-value-hint">
+            <span id="mb-value-hint" class="hint">0–65535，可写 0x 前缀</span>
+          </div>
+          <div class="fld wide" id="mb-row-values" hidden>
+            <label for="mb-values">数值列表</label>
+            <textarea id="mb-values" class="mono" rows="2" spellcheck="false" autocomplete="off" aria-describedby="mb-values-hint"></textarea>
+            <span id="mb-values-hint" class="hint">空格或逗号分隔；FC15 用 0/1，FC16 每项 0–65535</span>
+          </div>
+          <div class="fld">
+            <label for="mb-timeout">应答超时（毫秒）</label>
+            <input id="mb-timeout" class="mono" inputmode="numeric" autocomplete="off" value="1000">
+          </div>
+          <div class="fld">
+            <label for="mb-maxresp">设备最大应答时间（毫秒，可选）</label>
+            <input id="mb-maxresp" class="mono" inputmode="numeric" autocomplete="off" aria-describedby="mb-maxresp-hint">
+            <span id="mb-maxresp-hint" class="hint">填写后，早于该时间写出的旧请求不再视为应答来源；留空表示没有这个隔离依据</span>
+          </div>
+          <p id="mb-error" class="form-error wide" role="alert" hidden></p>
+          <div class="form-actions wide">
+            <button type="button" id="mb-preview">预览</button>
+            <button type="button" id="mb-send" class="primary" aria-describedby="mb-send-reason">发送</button>
+            <span id="mb-send-reason" class="reason-line" hidden></span>
+          </div>
+        </form>
+        <div id="mb-preview-out" class="mb-out"></div>
+        <div id="mb-result" class="mb-out" aria-live="polite"></div>
+      </section>
+      <section class="panel" aria-labelledby="h-mb-frames">
+        <h3 id="h-mb-frames">帧记录</h3>
+        <p id="mb-frames-note" class="hint"></p>
+        <ol id="mb-frames" class="frames" tabindex="0" aria-label="Modbus 帧记录"></ol>
+      </section>
+    </div>
+  </section>
+
+  <section id="view-analysis" class="view" aria-labelledby="h-analysis" hidden>
+    <div class="view-head">
+      <h2 id="h-analysis" class="view-title" tabindex="-1">数据分析</h2>
+    </div>
+    <section class="panel" aria-labelledby="h-an-counters">
+      <h3 id="h-an-counters">计数</h3>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead><tr><th scope="col">通道</th><th scope="col">状态</th><th scope="col" class="num">收到字节</th><th scope="col" class="num">发出字节</th><th scope="col" class="num">收到次数</th><th scope="col" class="num">发出次数</th></tr></thead>
+          <tbody id="an-counters"></tbody>
+        </table>
+      </div>
+      <p id="an-counters-empty" class="empty-line">还没有通道。</p>
+    </section>
+    <section class="panel" aria-labelledby="h-an-filters">
+      <h3 id="h-an-filters">已保存的筛选</h3>
+      <form id="form-filter" class="inline-form" novalidate>
+        <label class="fld-inline">名称 <input id="flt-name" maxlength="100" autocomplete="off" placeholder="可选"></label>
+        <label class="fld-inline">方向 <select id="flt-dir"><option value="both">双向</option><option value="rx">只看接收 RX</option><option value="tx">只看发送 TX</option></select></label>
+        <label class="fld-inline">通道 <select id="flt-channel"><option value="">全部通道</option></select></label>
+        <button type="submit">添加筛选</button>
+      </form>
+      <p id="flt-note" class="result-line" aria-live="polite"></p>
+      <ul id="an-filters" class="items"></ul>
+      <p id="an-filters-empty" class="empty-line">还没有保存的筛选。筛选只改变终端显示，不停止采集。</p>
+    </section>
+    <section class="panel" aria-labelledby="an-parsers-title">
+      <h3 id="an-parsers-title" tabindex="-1">协议解析</h3>
+      <div class="table-wrap">
+        <table class="grid">
+          <thead><tr><th scope="col">通道</th><th scope="col">类型 · 参数</th><th scope="col">解析</th></tr></thead>
+          <tbody id="an-parsers"></tbody>
+        </table>
+      </div>
+      <p id="an-parsers-empty" class="empty-line">还没有通道。</p>
+      <p id="an-parsers-note" class="result-line" aria-live="polite"></p>
+      <p class="hint">解析结果显示在 Modbus 页的帧记录中；每个通道最多绑定一种解析。</p>
+    </section>
+    <section class="panel" aria-labelledby="h-an-wave">
+      <h3 id="h-an-wave">波形</h3>
+      <p class="sub"><span aria-hidden="true">⊘ </span>首版未提供</p>
+    </section>
+  </section>
+
+  <section id="view-settings" class="view" aria-labelledby="h-settings" hidden>
+    <div class="view-head">
+      <h2 id="h-settings" class="view-title" tabindex="-1">设置</h2>
+    </div>
+    <section class="panel" aria-labelledby="h-set-project">
+      <h3 id="h-set-project">工程</h3>
+      <form id="form-name" class="inline-form" novalidate>
+        <label class="fld-inline">工程名 <input id="set-name" maxlength="200" autocomplete="off"></label>
+        <button type="submit">保存名称</button>
+      </form>
+      <p id="set-name-note" class="result-line" aria-live="polite"></p>
+      <dl class="kv-list">
+        <div class="kv"><dt>文件</dt><dd id="set-file" class="mono">尚未保存为工程文件</dd></div>
+        <div class="kv"><dt>状态</dt><dd id="set-dirty"><span id="set-dirty-icon" aria-hidden="true">○</span> <span id="set-dirty-text">无未保存的更改</span></dd></div>
+      </dl>
+      <div class="row-actions">
+        <button type="button" id="set-open">打开…</button>
+        <button type="button" id="set-save" class="primary">保存</button>
+        <button type="button" id="set-saveas">另存为…</button>
+      </div>
+      <p id="set-file-reason" class="reason-line" hidden></p>
+      <p id="set-file-note" class="result-line" aria-live="polite"></p>
+      <p class="hint">打开和保存使用系统文件对话框；名称、预设、筛选和解析的更改在保存工程后才写入文件。</p>
+    </section>
+    <section class="panel" aria-labelledby="h-set-presets">
+      <h3 id="h-set-presets">发送预设</h3>
+      <form id="form-preset" class="form-grid" novalidate>
+        <div class="fld">
+          <label for="pr-name">名称</label>
+          <input id="pr-name" maxlength="100" autocomplete="off" placeholder="可选">
+        </div>
+        <div class="fld">
+          <label for="pr-enc">编码</label>
+          <select id="pr-enc"><option value="hex">Hex</option><option value="text">文本 UTF-8</option><option value="base64">Base64</option></select>
+        </div>
+        <div class="fld">
+          <label for="pr-channel">通道</label>
+          <select id="pr-channel"><option value="">不绑定通道</option></select>
+        </div>
+        <div class="fld wide">
+          <label for="pr-data">数据</label>
+          <textarea id="pr-data" class="mono" rows="2" spellcheck="false" autocomplete="off" aria-describedby="pr-preview"></textarea>
+          <span id="pr-preview" class="preview mono"></span>
+        </div>
+        <p id="pr-error" class="form-error wide" role="alert" hidden></p>
+        <div class="form-actions wide"><button type="submit" id="pr-add">添加预设</button></div>
+      </form>
+      <p id="pr-note" class="result-line" aria-live="polite"></p>
+      <ul id="pr-list" class="items"></ul>
+      <p id="pr-empty" class="empty-line">还没有预设。</p>
+      <p class="hint">预设只填入发送栏，不会直接发送；绑定通道的预设会选中对应通道。</p>
+    </section>
+    <section class="panel" aria-labelledby="h-set-session">
+      <h3 id="h-set-session">会话</h3>
+      <p id="set-session">—</p>
+    </section>
+    <section class="panel" aria-labelledby="h-set-about">
+      <h3 id="h-set-about">关于</h3>
+      <dl class="kv-list">
+        <div class="kv"><dt>程序</dt><dd id="set-about-name">—</dd></div>
+        <div class="kv"><dt>版本</dt><dd id="set-about-version" class="mono">—</dd></div>
+        <div class="kv"><dt>实例</dt><dd id="set-about-instance" class="mono">—</dd></div>
+        <div class="kv"><dt>首版未提供</dt><dd id="set-caps">—</dd></div>
+      </dl>
+      <p class="hint">Modbus 请求可使用串口（RTU）或 TCP 客户端。TCP 服务端支持被动观察，UDP 和 J-Link RTT 提供原始收发。</p>
+      <h4>第三方组件</h4>
+      <ul class="plain-list">
+        <li>cpp-httplib v0.24.0 · MIT License</li>
+        <li>nlohmann/json 3.12.0 · MIT License</li>
+      </ul>
+      <p class="hint">完整许可证文本随程序分发，位于程序目录的 licenses 文件夹。</p>
+    </section>
+  </section>
+</main>
+</div>
+<dialog id="dlg-confirm" class="dlg" aria-labelledby="confirm-title">
+  <h2 id="confirm-title">确认</h2>
+  <p id="confirm-message"></p>
+  <dl id="confirm-rows" class="kv-list"></dl>
+  <div class="dlg-actions">
+    <button type="button" id="confirm-cancel">取消</button>
+    <button type="button" id="confirm-ok" class="primary">确认</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-channel" class="dlg dlg-wide" aria-labelledby="chdlg-title">
+  <form id="form-channel" novalidate>
+    <h2 id="chdlg-title">添加通道</h2>
+    <div class="form-grid">
+      <div class="fld">
+        <label for="ch-name">名称</label>
+        <input id="ch-name" maxlength="200" autocomplete="off" placeholder="可选，例如 主控板">
+      </div>
+      <div class="fld">
+        <label for="ch-type">类型</label>
+        <select id="ch-type"><option value="serial">串口</option><option value="jlinkRtt">J-Link RTT</option><option value="tcpClient">TCP 客户端</option><option value="tcpServer">TCP 服务器</option><option value="udp">UDP</option></select>
+      </div>
+    </div>
+    <fieldset id="fs-serial" class="form-grid">
+      <legend>串口参数</legend>
+      <div class="fld wide">
+        <label for="ch-port">端口</label>
+        <div class="with-btn">
+          <input id="ch-port" class="mono" list="dl-ports" autocomplete="off" placeholder="COM3" aria-describedby="ch-port-note">
+          <button type="button" id="ch-refresh-ports">刷新串口</button>
+        </div>
+        <span id="ch-port-note" class="hint" aria-live="polite"></span>
+        <datalist id="dl-ports"></datalist>
+      </div>
+      <div class="fld">
+        <label for="ch-baud">波特率</label>
+        <input id="ch-baud" class="mono" list="dl-baud" inputmode="numeric" autocomplete="off">
+        <datalist id="dl-baud"><option value="1200"></option><option value="2400"></option><option value="4800"></option><option value="9600"></option><option value="19200"></option><option value="38400"></option><option value="57600"></option><option value="115200"></option><option value="230400"></option><option value="460800"></option><option value="921600"></option></datalist>
+      </div>
+      <div class="fld">
+        <label for="ch-databits">数据位</label>
+        <select id="ch-databits"><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select>
+      </div>
+      <div class="fld">
+        <label for="ch-parity">校验</label>
+        <select id="ch-parity"><option value="none">无校验</option><option value="odd">奇校验</option><option value="even">偶校验</option><option value="mark">标记</option><option value="space">空格</option></select>
+      </div>
+      <div class="fld">
+        <label for="ch-stopbits">停止位</label>
+        <select id="ch-stopbits"><option value="1">1</option><option value="1.5">1.5</option><option value="2">2</option></select>
+      </div>
+      <div class="fld">
+        <label for="ch-flow">流控</label>
+        <select id="ch-flow"><option value="none">无</option><option value="hardware">硬件（RTS/CTS）</option><option value="software">软件（XON/XOFF）</option></select>
+      </div>
+    </fieldset>
+    <fieldset id="fs-jlinkRtt" class="form-grid" hidden>
+      <legend>J-Link RTT 参数</legend>
+      <div class="fld wide">
+        <label for="ch-rtt-mode">连接方式</label>
+        <select id="ch-rtt-mode" aria-describedby="ch-rtt-mode-hint"><option value="usb">USB 直连 J-Link 探针</option><option value="bridge">接入已有 RTT 服务</option></select>
+        <span id="ch-rtt-mode-hint" class="hint">请运行已集成 SEGGER RTT 的目标固件。终端从 0 号上行缓冲区接收日志，通过 0 号下行缓冲区发送。</span>
+      </div>
+      <div id="ch-rtt-usb" class="form-grid wide">
+        <div class="fld">
+          <label for="ch-rtt-device">目标芯片型号</label>
+          <input id="ch-rtt-device" class="mono" list="dl-rtt-devices" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 STM32F407VG">
+          <datalist id="dl-rtt-devices"><option value="STM32F103C8"></option><option value="STM32F407VG"></option><option value="STM32H743VI"></option><option value="NRF52840_XXAA"></option><option value="GD32F303RC"></option><option value="RP2040"></option></datalist>
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-interface">调试接口</label>
+          <select id="ch-rtt-interface"><option value="SWD">SWD</option><option value="JTAG">JTAG</option></select>
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-speed">接口速度（kHz）</label>
+          <input id="ch-rtt-speed" class="mono" list="dl-rtt-speeds" inputmode="numeric" autocomplete="off">
+          <datalist id="dl-rtt-speeds"><option value="1000"></option><option value="4000"></option><option value="8000"></option><option value="12000"></option><option value="20000"></option></datalist>
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-serial">探针序列号（可选）</label>
+          <input id="ch-rtt-serial" class="mono" inputmode="numeric" maxlength="10" autocomplete="off" placeholder="连接多个探针时填写">
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-usb-timeout">连接超时（毫秒）</label>
+          <input id="ch-rtt-usb-timeout" class="mono" inputmode="numeric" autocomplete="off">
+        </div>
+        <p class="hint wide">直连使用本机安装的 SEGGER J-Link 软件包。若调试器已占用探针，可选择“接入已有 RTT 服务”。</p>
+      </div>
+      <div id="ch-rtt-bridge" class="form-grid wide" hidden>
+        <div class="fld">
+          <label for="ch-rtt-host">RTT 服务主机</label>
+          <input id="ch-rtt-host" class="mono" maxlength="253" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-port">RTT Telnet 端口</label>
+          <input id="ch-rtt-port" class="mono" inputmode="numeric" autocomplete="off">
+        </div>
+        <div class="fld">
+          <label for="ch-rtt-bridge-timeout">连接超时（毫秒）</label>
+          <input id="ch-rtt-bridge-timeout" class="mono" inputmode="numeric" autocomplete="off">
+        </div>
+        <p class="hint wide">请先用调试器连接目标并启用 RTT 服务，然后填写它的 RTT Telnet 端口（通常为 19021）。</p>
+      </div>
+    </fieldset>
+    <fieldset id="fs-tcpClient" class="form-grid" hidden>
+      <legend>TCP 客户端参数</legend>
+      <div class="fld wide">
+        <label for="ch-host">主机</label>
+        <input id="ch-host" class="mono" maxlength="253" autocomplete="off" placeholder="192.168.1.10 或主机名">
+      </div>
+      <div class="fld">
+        <label for="ch-tport">端口</label>
+        <input id="ch-tport" class="mono" inputmode="numeric" autocomplete="off" placeholder="502">
+      </div>
+      <div class="fld">
+        <label for="ch-ctimeout">连接超时（毫秒）</label>
+        <input id="ch-ctimeout" class="mono" inputmode="numeric" autocomplete="off">
+      </div>
+    </fieldset>
+    <fieldset id="fs-tcpServer" class="form-grid" hidden>
+      <legend>TCP 服务器参数</legend>
+      <div class="fld">
+        <label for="ch-saddr">本地地址</label>
+        <input id="ch-saddr" class="mono" autocomplete="off" aria-describedby="ch-saddr-hint">
+      </div>
+      <div class="fld">
+        <label for="ch-sport">本地端口</label>
+        <input id="ch-sport" class="mono" inputmode="numeric" autocomplete="off" aria-describedby="ch-saddr-hint">
+      </div>
+      <p id="ch-saddr-hint" class="hint wide">0.0.0.0 或 :: 监听所有网卡（设备网络可连入此数据通道）；端口 0 为系统分配</p>
+    </fieldset>
+    <fieldset id="fs-udp" class="form-grid" hidden>
+      <legend>UDP 参数</legend>
+      <div class="fld">
+        <label for="ch-uaddr">本地地址</label>
+        <input id="ch-uaddr" class="mono" autocomplete="off">
+      </div>
+      <div class="fld">
+        <label for="ch-uport">本地端口</label>
+        <input id="ch-uport" class="mono" inputmode="numeric" autocomplete="off">
+      </div>
+      <div class="fld">
+        <label for="ch-raddr">远端地址（可选）</label>
+        <input id="ch-raddr" class="mono" maxlength="253" autocomplete="off" aria-describedby="ch-udp-hint">
+      </div>
+      <div class="fld">
+        <label for="ch-rport">远端端口（可选）</label>
+        <input id="ch-rport" class="mono" inputmode="numeric" autocomplete="off" aria-describedby="ch-udp-hint">
+      </div>
+      <p id="ch-udp-hint" class="hint wide">远端地址和端口须同时填写；不设远端时只收不发</p>
+    </fieldset>
+    <p id="ch-error" class="form-error" role="alert" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" id="ch-cancel">取消</button>
+      <button type="submit" id="ch-save" class="primary">保存</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Build & package outputs
+/build/
+/build-*/
+/out/
+/dist/
+/release/
+
+# Compiled artifacts & local test outputs
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.zip
+
+# Editor & OS clutter
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db

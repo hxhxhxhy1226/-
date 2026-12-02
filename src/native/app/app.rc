@@ -1,0 +1,34 @@
+// Resources of EmbeddedDebugTerminal.exe. ASCII only: windres reads this file in the
+// ANSI code page. Keep the version numbers in step with project(VERSION) in CMakeLists.txt.
+// app.ico is generated from web/favicon.svg by tools/make_icon.py.
+#include <windows.h>
+
+1 ICON "app.ico"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0, 2, 0, 0
+PRODUCTVERSION 0, 2, 0, 0
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Embedded Multi-Protocol Debug Terminal"
+      VALUE "FileVersion", "0.2.0"
+      VALUE "InternalName", "EmbeddedDebugTerminal"
+      VALUE "OriginalFilename", "EmbeddedDebugTerminal.exe"
+      VALUE "ProductName", "Embedded Multi-Protocol Debug Terminal"
+      VALUE "ProductVersion", "0.2.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

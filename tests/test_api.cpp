@@ -1,0 +1,1048 @@
+// ApiServer over real HTTP on 127.0.0.1 (docs/API.md). Launch codes, tokens and
+// tickets are compared with CHECK only and never printed; no httplib logger is set
+// (the event-stream URL carries the ticket). Every wait is bounded.
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <httplib.h>
+
+#include "core/auth.h"
+#include "core/bytes.h"
+#include "core/clock.h"
+#include "core/engine.h"
+#include "core/events.h"
+#include "core/json.h"
+#include "testing.h"
+#include "web_manifest.h"
+#include "webserver/api_server.h"
+
+using namespace edt;
+
+namespace {
+
+constexpr size_t kNpos = std::string::npos;
+constexpr size_t kMiB = 1024 * 1024;
+const char* const kJsonType = "application/json; charset=utf-8";
+const std::string kNull = "(null)";  // str() of a non-string
+const char* const kCsp =
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'";
+
+struct WsaInit {
+  WsaInit() {
+    WSADATA d{};
+    WSAStartup(MAKEWORD(2, 2), &d);
+  }
+  ~WsaInit() { WSACleanup(); }
+} wsaInit;
+
+int64_t nowMs() { return edt::clock::monotonicUs() / 1000; }
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+std::string lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+bool contains(const std::string& s, const std::string& part) { return s.find(part) != kNpos; }
+
+bool allDigits(const std::string& s) {
+  if (s.empty()) return false;
+  for (const char c : s)
+    if (c < '0' || c > '9') return false;
+  return true;
+}
+
+bool hasHighByte(const std::string& s) {
+  for (const char c : s)
+    if (static_cast<unsigned char>(c) >= 0x80) return true;
+  return false;
+}
+
+bool isHex32(const std::string& s) {
+  if (s.size() != 32) return false;
+  for (const char c : s)
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  return true;
+}
+
+bool isBase64Url(const std::string& s) {
+  if (s.empty()) return false;
+  for (const char c : s)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return false;
+  return true;
+}
+
+Json parseJson(const std::string& text) { return Json::parse(text, nullptr, false); }
+
+const Json& field(const Json& j, const char* name) {
+  static const Json missing;
+  if (!j.is_object()) return missing;
+  const auto it = j.find(name);
+  return it == j.end() ? missing : *it;
+}
+
+std::string str(const Json& j) { return j.is_string() ? j.get<std::string>() : kNull; }
+
+int64_t toI64(const std::string& s) { return std::strtoll(s.c_str(), nullptr, 10); }
+
+std::wstring env(const wchar_t* name) {
+  wchar_t buf[4096];
+  const DWORD n = GetEnvironmentVariableW(name, buf, 4096);
+  return n > 0 && n < 4096 ? std::wstring(buf, n) : std::wstring();
+}
+
+// The page directory: EDT_WEB_ROOT (set by CTest), else <EDT_SOURCE_DIR>\web.
+std::wstring webRoot() {
+  std::wstring root = env(L"EDT_WEB_ROOT");
+  if (root.empty()) {
+    const std::wstring src = env(L"EDT_SOURCE_DIR");
+    root = src.empty() ? std::wstring(L"web") : src + L"\\web";
+  }
+  return root;
+}
+
+// The file as it is on disk now ("" if unreadable). Manifest names are ASCII.
+std::string readDisk(const std::wstring& root, const char* name) {
+  std::wstring path = root + L"\\";
+  for (const char* p = name; *p; ++p) path += static_cast<wchar_t>(static_cast<unsigned char>(*p));
+  const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  std::string out;
+  if (h == INVALID_HANDLE_VALUE) return out;
+  char buf[65536];
+  DWORD got = 0;
+  while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0) out.append(buf, got);
+  CloseHandle(h);
+  return out;
+}
+
+// docs/API.md section 12.
+std::string expectedType(const std::string& name) {
+  const auto ends = [&name](const char* ext) {
+    const size_t n = std::strlen(ext);
+    return name.size() >= n && name.compare(name.size() - n, n, ext) == 0;
+  };
+  if (ends(".html")) return "text/html; charset=utf-8";
+  if (ends(".css")) return "text/css; charset=utf-8";
+  if (ends(".js")) return "text/javascript; charset=utf-8";
+  if (ends(".svg")) return "image/svg+xml";
+  if (ends(".ico")) return "image/x-icon";
+  return "application/octet-stream";
+}
+
+// A chunk-size line: hex digits, optionally followed by ";extension".
+bool parseHex(const std::string& s, size_t& out) {
+  out = 0;
+  size_t digits = 0;
+  for (const char c : s) {
+    int v = 0;
+    if (c >= '0' && c <= '9') v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else if (c == ';' && digits > 0) break;
+    else return false;
+    if (++digits > 8) return false;
+    out = out * 16 + static_cast<size_t>(v);
+  }
+  return digits > 0;
+}
+
+// Moves complete chunks from `in` to `out`. True once the last chunk was consumed.
+bool decodeChunks(std::string& in, std::string& out, bool& bad) {
+  for (;;) {
+    const size_t eol = in.find("\r\n");
+    if (eol == kNpos) return false;
+    size_t size = 0;
+    if (!parseHex(in.substr(0, eol), size)) {
+      bad = true;
+      return false;
+    }
+    if (size == 0) {
+      if (in.size() < eol + 4) return false;
+      if (in.compare(eol + 2, 2, "\r\n") != 0) {
+        bad = true;
+        return false;
+      }
+      in.erase(0, eol + 4);
+      return true;
+    }
+    if (in.size() < eol + 2 + size + 2) return false;
+    out.append(in, eol + 2, size);
+    in.erase(0, eol + 2 + size + 2);
+  }
+}
+
+struct Resp {
+  int status = 0;
+  std::vector<std::pair<std::string, std::string>> headers;  // names in lower case
+  std::string body;
+
+  size_t count(const char* name) const {
+    size_t n = 0;
+    for (const auto& h : headers)
+      if (h.first == name) ++n;
+    return n;
+  }
+  std::string header(const char* name) const {
+    for (const auto& h : headers)
+      if (h.first == name) return h.second;
+    return std::string();
+  }
+};
+
+Resp fromClient(const httplib::Result& r) {
+  Resp out;
+  if (!r) return out;
+  out.status = r->status;
+  for (const auto& h : r->headers) out.headers.emplace_back(lower(h.first), h.second);
+  out.body = r->body;
+  return out;
+}
+
+bool readable(SOCKET s, int ms) {
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(s, &set);
+  timeval tv{};
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  return select(0, &set, nullptr, nullptr, &tv) > 0;
+}
+
+// A blocking socket connected to 127.0.0.1:port within `ms`, or INVALID_SOCKET.
+SOCKET connectLoopback(int port, int ms) {
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return s;
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<u_short>(port));
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  u_long nonBlocking = 1;
+  ioctlsocket(s, FIONBIO, &nonBlocking);
+  bool ok = connect(s, reinterpret_cast<const sockaddr*>(&a), static_cast<int>(sizeof a)) == 0;
+  if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+    fd_set w, e;
+    FD_ZERO(&w);
+    FD_ZERO(&e);
+    FD_SET(s, &w);
+    FD_SET(s, &e);
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    ok = select(0, nullptr, &w, &e, &tv) > 0 && FD_ISSET(s, &w) && !FD_ISSET(s, &e);
+  }
+  nonBlocking = 0;
+  ioctlsocket(s, FIONBIO, &nonBlocking);
+  if (!ok) {
+    closesocket(s);
+    return INVALID_SOCKET;
+  }
+  return s;
+}
+
+// One raw HTTP/1.1 connection; `buf` holds received bytes not consumed yet.
+class Conn {
+ public:
+  explicit Conn(int port, int connectMs = 2000) : s_(connectLoopback(port, connectMs)) {}
+  ~Conn() { close(); }
+  Conn(const Conn&) = delete;
+  Conn& operator=(const Conn&) = delete;
+
+  bool ok() const { return s_ != INVALID_SOCKET; }
+  void close() {
+    if (s_ != INVALID_SOCKET) closesocket(s_);
+    s_ = INVALID_SOCKET;
+  }
+  bool write(const std::string& data) {
+    size_t done = 0;
+    while (ok() && done < data.size()) {
+      const int n = ::send(s_, data.data() + done,
+                           static_cast<int>(std::min<size_t>(data.size() - done, 65536)), 0);
+      if (n <= 0) return false;
+      done += static_cast<size_t>(n);
+    }
+    return ok();
+  }
+  // Appends the next received bytes to buf. False on timeout, end of stream or error.
+  bool more(int64_t deadlineMs) {
+    if (!ok() || eof_) return false;
+    const int64_t left = deadlineMs - nowMs();
+    if (left <= 0 || !readable(s_, static_cast<int>(left))) return false;
+    char tmp[65536];
+    const int n = recv(s_, tmp, static_cast<int>(sizeof tmp), 0);
+    if (n <= 0) {
+      eof_ = true;
+      return false;
+    }
+    buf.append(tmp, static_cast<size_t>(n));
+    return true;
+  }
+  // Reads one response; a reply to HEAD (`head`) has no body.
+  bool read(Resp& r, bool head = false, int ms = 5000) {
+    const int64_t deadline = nowMs() + ms;
+    r = Resp();
+    if (!readHead(r, deadline)) return false;
+    return head || readBody(r, deadline);
+  }
+  bool readHead(Resp& r, int64_t deadline) {
+    size_t end = 0;
+    while ((end = buf.find("\r\n\r\n")) == kNpos)
+      if (!more(deadline)) return false;
+    const std::string head = buf.substr(0, end);
+    buf.erase(0, end + 4);
+    if (head.size() < 12 || head.compare(0, 9, "HTTP/1.1 ") != 0) return false;
+    r.status = std::atoi(head.substr(9, 3).c_str());
+    size_t pos = head.find("\r\n");
+    while (pos != kNpos) {
+      const size_t next = head.find("\r\n", pos + 2);
+      const std::string line =
+          head.substr(pos + 2, next == kNpos ? std::string::npos : next - pos - 2);
+      const size_t colon = line.find(':');
+      if (colon != kNpos) {
+        size_t v = colon + 1;
+        while (v < line.size() && line[v] == ' ') ++v;
+        r.headers.emplace_back(lower(line.substr(0, colon)), line.substr(v));
+      }
+      pos = next;
+    }
+    return r.status >= 100;
+  }
+  bool readBody(Resp& r, int64_t deadline) {
+    if (lower(r.header("transfer-encoding")) == "chunked") {
+      bool bad = false;
+      while (!decodeChunks(buf, r.body, bad))
+        if (bad || !more(deadline)) return false;
+      return true;
+    }
+    if (r.count("content-length") > 0) {
+      const size_t n = static_cast<size_t>(toI64(r.header("content-length")));
+      while (buf.size() < n)
+        if (!more(deadline)) return false;
+      r.body = buf.substr(0, n);
+      buf.erase(0, n);
+      return true;
+    }
+    while (more(deadline)) {
+    }
+    r.body = buf;
+    buf.clear();
+    return eof_;
+  }
+
+  std::string buf;
+
+ private:
+  SOCKET s_;
+  bool eof_ = false;
+};
+
+// A request with the given header lines; Content-Length only for a non-empty body.
+std::string requestText(const char* method, const std::string& target,
+                        const std::vector<std::string>& lines,
+                        const std::string& body = std::string()) {
+  std::string out = std::string(method) + " " + target + " HTTP/1.1\r\n";
+  for (const std::string& l : lines) out += l + "\r\n";
+  if (!body.empty()) out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  return out + "\r\n" + body;
+}
+
+// GET /api/v1/events over a raw socket. `text` collects the decoded stream; a refused
+// request leaves its status and error body in `head`.
+class Stream {
+ public:
+  Stream(int port, const std::string& hostLine, const std::string& ticket) : c_(port) {
+    const int64_t deadline = nowMs() + 5000;
+    if (!c_.ok() ||
+        !c_.write("GET /api/v1/events?ticket=" + ticket + " HTTP/1.1\r\n" + hostLine +
+                  "\r\n\r\n") ||
+        !c_.readHead(head, deadline))
+      return;
+    if (head.status != 200) {
+      c_.readBody(head, deadline);
+      return;
+    }
+    ended_ = decodeChunks(c_.buf, text, bad_);
+  }
+
+  bool open() const { return head.status == 200 && !bad_; }
+  bool ended() const { return ended_; }
+  // Position of `needle` in text at or after `from`, reading for up to `ms`; kNpos if
+  // it did not arrive.
+  size_t waitFor(const std::string& needle, int ms, size_t from = 0) {
+    const int64_t deadline = nowMs() + ms;
+    for (;;) {
+      const size_t at = text.find(needle, from);
+      if (at != kNpos || ended_ || bad_ || !step(deadline)) return at;
+    }
+  }
+  // True if the response ended with its last chunk within `ms`.
+  bool waitEnd(int ms) {
+    const int64_t deadline = nowMs() + ms;
+    while (!ended_ && !bad_ && step(deadline)) {
+    }
+    return ended_;
+  }
+  void close() { c_.close(); }
+
+  Resp head;
+  std::string text;
+
+ private:
+  bool step(int64_t deadline) {
+    if (!c_.more(deadline)) return false;
+    ended_ = decodeChunks(c_.buf, text, bad_);
+    return true;
+  }
+
+  Conn c_;
+  bool ended_ = false;
+  bool bad_ = false;
+};
+
+const char* const kReady = "\n\nevent: ready\n";
+
+// Parsed data of the stream message whose first line is `first`, at or after `from`;
+// discarded if there is none. Every message follows ": ok\n\n" or another message.
+Json messageData(const std::string& text, const std::string& first, size_t from = 0) {
+  const std::string prefix = "\n\n" + first + "\ndata: ";
+  const size_t at = text.find(prefix, from);
+  if (at == kNpos) return Json(Json::value_t::discarded);
+  const size_t start = at + prefix.size();
+  const size_t end = text.find("\n\n", start);
+  if (end == kNpos) return Json(Json::value_t::discarded);
+  return parseJson(text.substr(start, end - start));
+}
+
+Json controlData(const std::string& text, const char* name, size_t from = 0) {
+  return messageData(text, std::string("event: ") + name, from);
+}
+
+Json eventData(const std::string& text, uint64_t id) {
+  return messageData(text, "id: " + std::to_string(id));
+}
+
+std::string eventLine(uint64_t id) { return "\n\nid: " + std::to_string(id) + "\n"; }
+
+// docs/API.md section 12, on every response; never a CORS header.
+void checkSecurityHeaders(const Resp& r) {
+  const std::pair<const char*, const char*> expected[] = {
+      {"content-security-policy", kCsp},
+      {"x-content-type-options", "nosniff"},
+      {"referrer-policy", "no-referrer"},
+      {"cache-control", "no-store"},
+      {"cross-origin-opener-policy", "same-origin"},
+      {"cross-origin-resource-policy", "same-origin"},
+  };
+  for (const auto& h : expected) {
+    CHECK_EQ(std::string(h.first) + ": " + std::to_string(r.count(h.first)),
+             std::string(h.first) + ": 1");
+    CHECK_EQ(r.header(h.first), std::string(h.second));
+  }
+  for (const auto& h : r.headers) CHECK(h.first.compare(0, 15, "access-control-") != 0);
+}
+
+// Checks an error response (docs/API.md "错误格式") and returns its "error" object.
+// None of `secrets` may appear in the body; the message is Chinese and names no code.
+Json checkError(const Resp& r, int status, const char* code,
+                const std::vector<std::string>& secrets = {}) {
+  CHECK_EQ(r.status, status);
+  CHECK_EQ(r.header("content-type"), std::string(kJsonType));
+  for (const std::string& s : secrets) CHECK(s.empty() || !contains(r.body, s));
+  const Json j = parseJson(r.body);
+  CHECK(j.is_object() && j.size() == 1 && j.contains("error"));
+  const Json e = j.at("error");
+  CHECK_EQ(str(field(e, "code")), std::string(code));
+  const std::string message = str(field(e, "message"));
+  CHECK(message != kNull && hasHighByte(message));
+  CHECK(!contains(message, code));
+  CHECK(allDigits(str(field(e, "timestampUs"))));
+  CHECK(e.contains("channelId") && e.contains("field"));
+  CHECK(field(e, "channelId").is_null() || field(e, "channelId").is_string());
+  CHECK(field(e, "field").is_null() || field(e, "field").is_string());
+  checkSecurityHeaders(r);
+  return e;
+}
+
+// The `field` of a 400 error, or kNull.
+std::string badField(const Resp& r, const char* code = "invalid_request",
+                     const std::vector<std::string>& secrets = {}) {
+  return str(field(checkError(r, 400, code, secrets), "field"));
+}
+
+std::string codeBody(const std::string& code) {
+  Json j = Json::object();
+  j["code"] = code;
+  return j.dump();
+}
+
+std::string ticketBody(const std::string& instanceId, const std::string& after) {
+  Json j = Json::object();
+  j["instanceId"] = instanceId;
+  j["afterEventId"] = after;
+  return j.dump();
+}
+
+// POST /channels body for a loopback TCP server on a system-assigned port.
+std::string channelBody(const std::string& rev, const char* extraKey = nullptr) {
+  Json settings = Json::object();
+  settings["localAddress"] = "127.0.0.1";
+  settings["localPort"] = 0;
+  Json j = Json::object();
+  j["displayName"] = "api test";
+  j["type"] = "tcpServer";
+  j["settings"] = std::move(settings);
+  j["expectedRevision"] = rev;
+  if (extraKey) j[extraKey] = 1;
+  return j.dump();
+}
+
+struct Setup {
+  events::Limits eventLimits;
+  auth::Limits authLimits;
+  int heartbeatMs = 200;
+  std::wstring root = webRoot();
+};
+
+// Engine (real transports, no path picker), session manager and server on 127.0.0.1.
+class Server {
+ public:
+  explicit Server(Setup s = Setup()) : root(s.root) {
+    engine::Options o;
+    o.eventLimits = s.eventLimits;
+    eng = std::make_unique<engine::Engine>(o);
+    sess = std::make_unique<auth::SessionManager>(s.authLimits);
+    edt::server::ServerOptions so;
+    so.webRoot = s.root;
+    so.heartbeatMs = s.heartbeatMs;
+    api = std::make_unique<edt::server::ApiServer>(*eng, *sess, so);
+    std::string error;
+    port = api->start(&error);
+    CHECK(port > 0);
+    host = "127.0.0.1:" + std::to_string(port);
+    origin = "http://" + host;
+  }
+  ~Server() {
+    eng->shutdown();
+    api->stop(1000);
+  }
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+
+  Resp request(const char* method, const std::string& target,
+               const std::string& body = {}, bool authenticated = true,
+               bool includeOrigin = true, const std::vector<std::string>& extras = {}) {
+    std::vector<std::string> lines{"Host: " + host};
+    if (includeOrigin) lines.push_back("Origin: " + origin);
+    if (authenticated && !token.empty()) lines.push_back("Authorization: Bearer " + token);
+    if (!body.empty()) lines.push_back("Content-Type: application/json");
+    lines.insert(lines.end(), extras.begin(), extras.end());
+    return raw(method, target, lines, body);
+  }
+
+  Resp raw(const char* method, const std::string& target,
+           const std::vector<std::string>& lines, const std::string& body = {}) {
+    Conn c(port);
+    CHECK(c.ok());
+    CHECK(c.write(requestText(method, target, lines, body)));
+    Resp r;
+    CHECK(c.read(r, std::strcmp(method, "HEAD") == 0));
+    return r;
+  }
+
+  void login() {
+    const std::string code = sess->issueLaunchCode();
+    const Resp r = request("POST", "/api/v1/session/exchange", codeBody(code), false);
+    CHECK_EQ(r.status, 200);
+    const Json j = parseJson(r.body);
+    CHECK(j.is_object());
+    token = str(field(j, "token"));
+    CHECK(token != kNull && token.size() == 43 && isBase64Url(token));
+    CHECK(isHex32(str(field(j, "instanceId"))));
+    CHECK(allDigits(str(field(j, "expiresAtUs"))));
+    checkSecurityHeaders(r);
+  }
+
+  Json snapshot() {
+    const Resp r = request("GET", "/api/v1/snapshot");
+    CHECK_EQ(r.status, 200);
+    checkSecurityHeaders(r);
+    const Json j = parseJson(r.body);
+    CHECK(j.is_object());
+    return j;
+  }
+
+  std::string ticket(const std::string& after) {
+    const Resp r = request("POST", "/api/v1/events-ticket", ticketBody(eng->instanceId(), after));
+    CHECK_EQ(r.status, 200);
+    const Json j = parseJson(r.body);
+    const std::string t = str(field(j, "ticket"));
+    CHECK(t.size() == 43 && isBase64Url(t));
+    CHECK(allDigits(str(field(j, "expiresAtUs"))));
+    return t;
+  }
+
+  Json waitOperation(const Resp& initial) {
+    CHECK(initial.status == 200 || initial.status == 202);
+    Json op = field(parseJson(initial.body), "operation");
+    CHECK(op.is_object());
+    const std::string id = str(field(op, "id"));
+    const int64_t deadline = nowMs() + 5000;
+    while (str(field(op, "state")) == "queued" || str(field(op, "state")) == "running") {
+      CHECK(nowMs() < deadline);
+      sleepMs(10);
+      const Resp r = request("GET", "/api/v1/operations/" + id);
+      CHECK_EQ(r.status, 200);
+      op = field(parseJson(r.body), "operation");
+    }
+    return op;
+  }
+
+  int port = 0;
+  std::wstring root;
+  std::string host, origin, token;
+  std::unique_ptr<engine::Engine> eng;
+  std::unique_ptr<auth::SessionManager> sess;
+  std::unique_ptr<edt::server::ApiServer> api;
+};
+
+}  // namespace
+
+EDT_TEST(http_exchange_is_single_use_and_authenticates_snapshot) {
+  Server s;
+  const std::string code = s.sess->issueLaunchCode();
+  const Resp r = s.request("POST", "/api/v1/session/exchange", codeBody(code), false);
+  CHECK_EQ(r.status, 200);
+  const Json j = parseJson(r.body);
+  s.token = str(field(j, "token"));
+  CHECK(s.token.size() == 43 && isBase64Url(s.token));
+  CHECK(isHex32(str(field(j, "instanceId"))));
+  CHECK(toI64(str(field(j, "expiresAtUs"))) - clock::wallUs() > 7LL * 3600 * 1000000);
+  checkError(s.request("POST", "/api/v1/session/exchange", codeBody(code), false),
+             401, "invalid_code", {code, s.token});
+  checkError(s.request("GET", "/api/v1/snapshot", {}, false), 401, "unauthorized", {s.token});
+  checkError(s.raw("GET", "/api/v1/snapshot", {"Host: " + s.host, "Authorization: Bearer bad"}),
+             401, "unauthorized");
+  const Json snap = s.snapshot();
+  CHECK(str(field(snap, "instanceId")) == s.eng->instanceId());
+  CHECK_EQ(str(field(snap, "eventId")), std::string("0"));
+  CHECK_EQ(str(field(snap, "projectRevision")), std::string("1"));
+  CHECK(field(snap, "savedRevision").is_null());
+  CHECK(field(snap, "dirty") == false);
+  CHECK(field(snap, "channels").is_array() && field(snap, "channels").empty());
+  CHECK(field(snap, "operations").is_array() && field(snap, "operations").empty());
+  CHECK_EQ(field(field(snap, "limits"), "maxSendBytes"), Json(kMiB));
+  CHECK_EQ(field(field(snap, "limits"), "maxChannels"), Json(32));
+  CHECK(field(field(snap, "capabilities"), "autoReconnect") == false);
+  CHECK(!contains(snap.dump(), s.token) && !contains(snap.dump(), code));
+}
+
+EDT_TEST(http_host_and_origin_are_checked_on_pages_errors_and_api) {
+  Server s;
+  s.login();
+  const std::string code = s.sess->issueLaunchCode();
+  checkError(s.raw("GET", "/", {"Host: localhost:" + std::to_string(s.port)}),
+             403, "forbidden_host");
+  checkError(s.raw("GET", "/missing", {"Host: localhost:" + std::to_string(s.port)}),
+             403, "forbidden_host");
+  checkError(s.raw("GET", "/", {"Host: " + s.host, "Host: " + s.host}),
+             403, "forbidden_host");
+  checkError(s.raw("GET", "/", {"Host: " + s.host, "Origin: https://example.test"}),
+             403, "forbidden_origin");
+  checkError(s.raw("POST", "/api/v1/session/exchange", {"Host: " + s.host,
+              "Content-Type: application/json"}, codeBody(code)), 403, "forbidden_origin", {code});
+  checkError(s.raw("POST", "/api/v1/session/exchange", {"Host: " + s.host,
+              "Origin: " + s.origin, "Origin: " + s.origin,
+              "Content-Type: application/json"}, codeBody(code)), 403, "forbidden_origin", {code});
+  const Resp page = s.request("GET", "/", {}, false, false);
+  CHECK_EQ(page.status, 200);
+  checkSecurityHeaders(page);
+}
+
+EDT_TEST(http_static_manifest_is_served_offline_with_exact_types) {
+  Server s;
+  for (const char* const* f = web::kStaticFiles; *f; ++f) {
+    const Resp r = s.request("GET", "/" + std::string(*f), {}, false, false);
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(r.header("content-type"), expectedType(*f));
+    CHECK_EQ(r.body, readDisk(s.root, *f));
+    checkSecurityHeaders(r);
+  }
+  const Resp page = s.request("GET", "/", {}, false, false);
+  CHECK_EQ(page.body, readDisk(s.root, "index.html"));
+  const Resp head = s.request("HEAD", "/index.html", {}, false, false);
+  CHECK_EQ(head.status, 200);
+  CHECK(head.body.empty());
+  CHECK_EQ(head.header("content-type"), std::string("text/html; charset=utf-8"));
+  checkSecurityHeaders(head);
+  for (const char* path : {"/docs/API.md", "/../CMakeLists.txt", "/%2e%2e/CMakeLists.txt",
+                          "/index.html/", "/nested/app.js", "/README.md"})
+    checkError(s.request("GET", path, {}, false, false), 404, "not_found");
+}
+
+EDT_TEST(http_json_objects_utf8_depth_duplicate_fields_and_content_type) {
+  Server s;
+  s.login();
+  for (const std::string& body : {std::string("[1]"), std::string("null"), std::string("{"),
+                                  std::string("{\"expectedRevision\":\"1\",\"expectedRevision\":\"1\"}"),
+                                  std::string("{\"expectedRevision\":\"1\",\"projectName\":\"\xFF\"}"),
+                                  std::string("{\"expectedRevision\":\"1\",\"uiState\":") +
+                                      std::string(70, '[') + "0" + std::string(70, ']') + "}"})
+    checkError(s.request("PUT", "/api/v1/projects/settings", body), 400, "invalid_request");
+  checkError(s.raw("POST", "/api/v1/session/exchange", {"Host: " + s.host,
+              "Origin: " + s.origin, "Content-Type: text/plain"}, "{}"), 400, "invalid_request");
+  checkError(s.raw("POST", "/api/v1/session/exchange", {"Host: " + s.host,
+              "Origin: " + s.origin, "Content-Type: application/json; charset=gbk"}, "{}"),
+             400, "invalid_request");
+  checkError(s.request("POST", "/api/v1/channels"), 400, "invalid_request");
+  CHECK_EQ(badField(s.request("POST", "/api/v1/channels", channelBody("1", "unexpected"))),
+           std::string("unexpected"));
+  CHECK_EQ(badField(s.request("POST", "/api/v1/session/exchange", "{\"code\":7}", false)),
+           std::string("code"));
+  checkError(s.request("GET", "/api/v1/snapshot", "{}"), 400, "invalid_request");
+  const Json before = s.snapshot();
+  CHECK_EQ(str(field(before, "projectRevision")), std::string("1"));
+  CHECK(field(before, "channels").empty());
+}
+
+EDT_TEST(http_body_limit_and_unknown_query_parameters) {
+  Server s;
+  s.login();
+  // The body includes JSON overhead: maxJsonBodyBytes limits encoded bytes.
+  std::string body = "{\"expectedRevision\":\"1\",\"projectName\":\"" + std::string(kMiB, 'x') + "\"}";
+  httplib::Client client("127.0.0.1", s.port);
+  client.set_connection_timeout(2);
+  client.set_read_timeout(3);
+  client.set_write_timeout(3);
+  const Resp huge = fromClient(client.Put("/api/v1/projects/settings",
+      {{"Origin", s.origin}, {"Authorization", "Bearer " + s.token}}, body, "application/json"));
+  checkError(huge, 413, "payload_too_large", {s.token});
+  checkError(s.request("GET", "/api/v1/snapshot?unknown=1"), 400, "invalid_request");
+  checkError(s.request("GET", "/api/v1/events?ticket=one&ticket=two", {}, false),
+             400, "invalid_request");
+  checkError(s.request("GET", "/api/v1/events?token=secret", {}, false), 400, "invalid_request", {"secret"});
+  const Resp apiHead = s.request("HEAD", "/api/v1/snapshot");
+  CHECK_EQ(apiHead.status, 404);
+  CHECK(apiHead.body.empty());  // HEAD never carries even an error response body
+  checkSecurityHeaders(apiHead);
+  checkError(s.request("GET", "/api/v1/snapshot/"), 404, "not_found");
+}
+
+EDT_TEST(http_channel_revision_lifecycle_and_listener_peer_requirement) {
+  Server s;
+  s.login();
+  const Resp created = s.request("POST", "/api/v1/channels", channelBody("1"));
+  CHECK_EQ(created.status, 201);
+  Json j = parseJson(created.body);
+  const std::string id = str(field(field(j, "channel"), "id"));
+  CHECK(id.compare(0, 3, "ch-") == 0 && id.size() == 11);
+  CHECK_EQ(str(field(j, "projectRevision")), std::string("2"));
+  checkError(s.request("POST", "/api/v1/channels", channelBody("1")), 409, "revision_conflict");
+  CHECK_EQ(Json(field(s.snapshot(), "channels").at(0).at("state")), Json("stopped"));
+  const Json opened = s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/open"));
+  CHECK_EQ(field(opened, "state"), Json("succeeded"));
+  CHECK_EQ(field(opened, "kind"), Json("open"));
+  CHECK(field(opened, "bytesWritten").is_null());
+  CHECK(field(field(field(opened, "result"), "endpoint"), "localPort").get<int>() > 0);
+  const Json snap = s.snapshot();
+  CHECK_EQ(field(snap, "channels").at(0).at("state"), Json("running"));
+  CHECK(field(snap, "channels").at(0).at("peers").empty());
+  CHECK_EQ(str(field(snap, "projectRevision")), std::string("2"));
+  checkError(s.request("POST", "/api/v1/channels/" + id + "/send", "{\"encoding\":\"hex\",\"data\":\"00 FF\"}"),
+             400, "invalid_field");
+  checkError(s.request("POST", "/api/v1/channels/" + id + "/send", "{\"encoding\":\"hex\",\"data\":\"0\",\"peerId\":\"p-9\"}"),
+             400, "invalid_data");
+  checkError(s.request("POST", "/api/v1/channels/" + id + "/send", "{\"encoding\":\"hex\",\"data\":\"00\",\"peerId\":\"p-9\"}"),
+             409, "peer_not_connected");
+  checkError(s.request("PUT", "/api/v1/channels/" + id, channelBody("2")), 409, "invalid_state");
+  checkError(s.request("DELETE", "/api/v1/channels/" + id + "?expectedRevision=2"), 409, "invalid_state");
+  const Json closed = s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/close", "{}"));
+  CHECK_EQ(field(closed, "state"), Json("succeeded"));
+  CHECK(field(field(closed, "result"), "alreadyStopped") == false);
+  const Json repeated = s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/close"));
+  CHECK(field(field(repeated, "result"), "alreadyStopped") == true);
+  checkError(s.request("POST", "/api/v1/channels/" + id + "/send", "{\"encoding\":\"hex\",\"data\":\"0\"}"),
+             409, "invalid_state");
+  CHECK_EQ(s.request("PUT", "/api/v1/channels/" + id, channelBody("2")).status, 200);
+  CHECK_EQ(s.request("DELETE", "/api/v1/channels/" + id + "?expectedRevision=3").status, 200);
+  const Json last = s.snapshot();
+  CHECK(field(last, "channels").empty());
+  CHECK_EQ(str(field(last, "projectRevision")), std::string("4"));
+  checkError(s.request("GET", "/api/v1/operations/op-does-not-exist"), 404, "not_found");
+}
+
+EDT_TEST(http_serial_enumeration_is_read_only_and_channel_quota_is_explicit) {
+  Server s;
+  s.login();
+  const Resp ports = s.request("GET", "/api/v1/serial-ports");
+  CHECK_EQ(ports.status, 200);
+  CHECK(field(parseJson(ports.body), "ports").is_array());
+  for (int i = 0; i < 32; ++i)
+    CHECK_EQ(s.request("POST", "/api/v1/channels", channelBody(std::to_string(i + 1))).status, 201);
+  checkError(s.request("POST", "/api/v1/channels", channelBody("33")), 429, "quota_exceeded");
+  CHECK_EQ(field(s.snapshot(), "channels").size(), size_t{32});
+}
+
+EDT_TEST(http_tcp_server_exchanges_exact_binary_bytes_with_selected_independent_peer) {
+  Server s;
+  s.login();
+  const Resp created = s.request("POST", "/api/v1/channels", channelBody("1"));
+  CHECK_EQ(created.status, 201);
+  const std::string id = str(field(field(parseJson(created.body), "channel"), "id"));
+  const Json opened = s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/open"));
+  CHECK_EQ(field(opened, "state"), Json("succeeded"));
+  const int port = field(field(field(opened, "result"), "endpoint"), "localPort").get<int>();
+  const auto waitPeers = [&](size_t count) {
+    const int64_t deadline = nowMs() + 2000;
+    Json peers;
+    do {
+      peers = field(s.snapshot(), "channels").at(0).at("peers");
+      if (peers.size() == count) return peers;
+      sleepMs(10);
+    } while (nowMs() < deadline);
+    FAIL("independent TCP peer was not reported");
+  };
+  Conn first(port);
+  CHECK(first.ok());
+  const std::string firstPeer = str(field(waitPeers(1).at(0), "peerId"));
+  Conn second(port);
+  CHECK(second.ok());
+  const Json peers = waitPeers(2);
+  const std::string secondPeer = str(field(peers.at(1), "peerId"));
+  CHECK(firstPeer != secondPeer);
+  const Json before = s.snapshot();
+  const std::string t = s.ticket(str(field(before, "eventId")));
+  Stream stream(s.port, "Host: " + s.host, t);
+  CHECK(stream.open() && stream.waitFor(kReady, 2000) != kNpos);
+  const char known[] = {'\0', static_cast<char>(0xFF), 'A', '\r', '\n'};
+  const std::string payload(known, sizeof known);
+  CHECK(first.write(payload));
+  const int64_t deadline = nowMs() + 2000;
+  Json snap;
+  do {
+    snap = s.snapshot();
+    if (snap.at("channels").at(0).at("counters").at("rxBytes") == "5") break;
+    sleepMs(10);
+  } while (nowMs() < deadline);
+  CHECK_EQ(snap.at("channels").at(0).at("counters").at("rxBytes"), Json("5"));
+  const Json tx = s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/send",
+      Json{{"encoding", "base64"}, {"data", "AP9BDQo="}, {"peerId", secondPeer}}.dump()));
+  CHECK_EQ(field(tx, "state"), Json("succeeded"));
+  CHECK_EQ(field(tx, "bytesWritten"), Json(5));
+  CHECK_EQ(field(field(tx, "result"), "peerId"), Json(secondPeer));
+  CHECK(second.more(nowMs() + 2000));
+  while (second.buf.size() < payload.size()) CHECK(second.more(nowMs() + 2000));
+  CHECK_EQ(second.buf, payload);  // independent socket confirms the actual bytes
+  CHECK(!first.more(nowMs() + 150));  // no implicit broadcast to the other peer
+  const Json after = s.snapshot();
+  CHECK_EQ(after.at("channels").at(0).at("counters").at("txBytes"), Json("5"));
+  CHECK(stream.waitFor(eventLine(static_cast<uint64_t>(toI64(str(field(after, "eventId"))))), 2000) != kNpos);
+  std::string rxBytes, txBytes;
+  const uint64_t start = static_cast<uint64_t>(toI64(str(field(before, "eventId")))) + 1;
+  const uint64_t end = static_cast<uint64_t>(toI64(str(field(after, "eventId"))));
+  for (uint64_t seq = start; seq <= end; ++seq) {
+    const Json event = eventData(stream.text, seq);
+    if (field(event, "type") != "data") continue;
+    const auto decoded = bytes::parseBase64(str(field(event, "data")));
+    CHECK(decoded.has_value());
+    CHECK_EQ(field(event, "byteCount"), Json(decoded->size()));
+    const std::string raw(decoded->begin(), decoded->end());
+    if (field(event, "direction") == "rx") {
+      rxBytes += raw;
+      CHECK_EQ(field(event, "peerId"), Json(firstPeer));
+    } else {
+      txBytes += raw;
+      CHECK_EQ(field(event, "peerId"), Json(secondPeer));
+      CHECK_EQ(field(event, "operationId"), field(tx, "id"));
+    }
+  }
+  CHECK_EQ(rxBytes, payload);
+  CHECK_EQ(txBytes, payload);
+  CHECK(field(s.waitOperation(s.request("POST", "/api/v1/channels/" + id + "/close")), "state") == "succeeded");
+}
+
+EDT_TEST(http_modbus_preview_and_unsupported_transport_are_truthful) {
+  Server s;
+  s.login();
+  CHECK_EQ(s.request("POST", "/api/v1/channels", channelBody("1")).status, 201);
+  const std::string serverId = str(field(s.snapshot(), "channels").at(0).at("id"));
+  const std::string request = "{\"unitId\":1,\"functionCode\":3,\"address\":0,\"quantity\":2,\"preview\":true}";
+  checkError(s.request("POST", "/api/v1/channels/" + serverId + "/modbus/requests", request),
+             501, "unsupported");
+  const std::string serial = "{\"displayName\":\"offline preview\",\"type\":\"serial\",\"settings\":{"
+      "\"portName\":\"COM9999\",\"baudRate\":19200,\"dataBits\":8,\"parity\":\"even\","
+      "\"stopBits\":1,\"flowControl\":\"none\"},\"expectedRevision\":\"2\"}";
+  const Resp r = s.request("POST", "/api/v1/channels", serial);
+  CHECK_EQ(r.status, 201);
+  const std::string id = str(field(field(parseJson(r.body), "channel"), "id"));
+  const Resp preview = s.request("POST", "/api/v1/channels/" + id + "/modbus/requests", request);
+  CHECK_EQ(preview.status, 200);
+  CHECK_EQ(Json(field(field(parseJson(preview.body), "preview"), "adu")), Json("01 03 00 00 00 02 C4 0B"));
+  CHECK(field(s.snapshot(), "operations").empty());
+  CHECK_EQ(Json(field(s.snapshot(), "channels").at(1).at("state")), Json("stopped"));
+}
+
+EDT_TEST(http_sse_replays_then_ready_and_follows_live_without_numbering_controls) {
+  Server s;
+  s.login();
+  for (int i = 0; i < 3; ++i) s.eng->hub().publish("probe", Json{{"value", i}}, clock::wallUs());
+  const std::string t = s.ticket("1");
+  Stream stream(s.port, "Host: " + s.host, t);
+  CHECK(stream.open());
+  CHECK_EQ(stream.head.header("content-type"), std::string("text/event-stream"));
+  checkSecurityHeaders(stream.head);
+  CHECK(stream.waitFor(kReady, 2000) != kNpos);
+  CHECK(stream.text.compare(0, 6, ": ok\n\n") == 0);
+  CHECK(stream.text.find(eventLine(1)) == kNpos);
+  CHECK(stream.text.find(eventLine(2)) < stream.text.find(eventLine(3)));
+  CHECK(stream.text.find(eventLine(3)) < stream.text.find(kReady));
+  CHECK_EQ(Json(field(controlData(stream.text, "ready"), "eventId")), Json("3"));
+  CHECK_EQ(Json(field(eventData(stream.text, 2), "eventId")), Json("2"));
+  CHECK_EQ(Json(field(eventData(stream.text, 2), "value")), Json(1));
+  s.eng->hub().publish("probe", Json{{"value", "live\ntext"}}, clock::wallUs());
+  CHECK(stream.waitFor(eventLine(4), 2000) != kNpos);
+  CHECK_EQ(Json(field(eventData(stream.text, 4), "value")), Json("live\ntext"));
+  CHECK(stream.waitFor("event: heartbeat\n", 1500) != kNpos);
+  CHECK(allDigits(str(field(controlData(stream.text, "heartbeat"), "serverTimeUs"))));
+  CHECK(!contains(stream.text, s.token) && !contains(stream.text, t));
+  Stream reuse(s.port, "Host: " + s.host, t);
+  checkError(reuse.head, 401, "invalid_ticket", {t, s.token});
+  stream.close();
+  const int64_t deadline = nowMs() + 2500;
+  while (s.eng->hub().streamCount() > 0 && nowMs() < deadline) sleepMs(20);
+  CHECK_EQ(s.eng->hub().streamCount(), size_t{0});
+}
+
+EDT_TEST(http_sse_signing_rejects_changed_evicted_and_future_cursors) {
+  Setup setup;
+  setup.eventLimits.historyEvents = 2;
+  Server s(setup);
+  s.login();
+  for (int i = 0; i < 4; ++i) s.eng->hub().publish("probe", Json::object(), clock::wallUs());
+  const auto sign = [&](const std::string& instance, const std::string& after) {
+    return s.request("POST", "/api/v1/events-ticket", ticketBody(instance, after));
+  };
+  CHECK_EQ(Json(field(checkError(sign("other-instance", "4"), 409, "resync_required"), "reason")),
+           Json("instance_changed"));
+  CHECK_EQ(Json(field(checkError(sign(s.eng->instanceId(), "0"), 409, "resync_required"), "reason")),
+           Json("history_evicted"));
+  CHECK_EQ(Json(field(checkError(sign(s.eng->instanceId(), "5"), 409, "resync_required"), "reason")),
+           Json("invalid_cursor"));
+  for (const char* cursor : {"01", "-1", "1.0", "18446744073709551616"})
+    checkError(sign(s.eng->instanceId(), cursor), 400, "invalid_field");
+  const std::string t = s.ticket("2");
+  s.eng->hub().publish("probe", Json::object(), clock::wallUs());
+  Stream stream(s.port, "Host: " + s.host, t);
+  CHECK(stream.open());
+  CHECK(stream.waitFor("event: resync_required\n", 2000) != kNpos);
+  CHECK_EQ(Json(field(controlData(stream.text, "resync_required"), "reason")), Json("history_evicted"));
+  CHECK(stream.waitEnd(2000));
+  CHECK(!contains(stream.text, kReady));
+}
+
+EDT_TEST(http_sse_quotas_do_not_block_commands_and_release_after_close) {
+  Setup setup;
+  setup.eventLimits.maxStreams = 2;
+  Server s(setup);
+  s.login();
+  const std::string t1 = s.ticket("0"), t2 = s.ticket("0");
+  Stream first(s.port, "Host: " + s.host, t1);
+  Stream second(s.port, "Host: " + s.host, t2);
+  CHECK(first.open() && second.open());
+  CHECK(first.waitFor(kReady, 2000) != kNpos);
+  CHECK(second.waitFor(kReady, 2000) != kNpos);
+  checkError(s.request("POST", "/api/v1/events-ticket", ticketBody(s.eng->instanceId(), "0")),
+             429, "quota_exceeded");
+  CHECK_EQ(s.request("POST", "/api/v1/channels", channelBody("1")).status, 201);
+  CHECK(first.waitFor(eventLine(1), 2000) != kNpos);
+  CHECK(second.waitFor(eventLine(1), 2000) != kNpos);
+  first.close();
+  const int64_t deadline = nowMs() + 2500;
+  while (s.eng->hub().streamCount() == 2 && nowMs() < deadline) sleepMs(20);
+  CHECK_EQ(s.eng->hub().streamCount(), size_t{1});
+  const std::string t3 = s.ticket("1");
+  Stream third(s.port, "Host: " + s.host, t3);
+  CHECK(third.open() && third.waitFor(kReady, 2000) != kNpos);
+  second.close();
+  third.close();
+}
+
+EDT_TEST(http_sse_live_lag_disconnects_only_that_stream_and_keeps_api_responsive) {
+  Server s;
+  s.login();
+  const std::string t = s.ticket("0");
+  Stream lagging(s.port, "Host: " + s.host, t);
+  CHECK(lagging.open() && lagging.waitFor(kReady, 2000) != kNpos);
+  // One shared-history entry larger than the allowed live lag makes the condition
+  // deterministic, independent of how much the local socket receive buffer accepts.
+  s.eng->hub().publish("probe", Json{{"text", std::string(3 * kMiB, 'x')}}, clock::wallUs());
+  const int64_t before = nowMs();
+  const Json snap = s.snapshot();
+  CHECK(nowMs() - before < 1000);
+  CHECK_EQ(str(field(snap, "eventId")), std::string("1"));
+  const std::string fresh = s.ticket("1");
+  Stream following(s.port, "Host: " + s.host, fresh);
+  CHECK(following.open() && following.waitFor(kReady, 2000) != kNpos);
+  CHECK(lagging.waitFor("event: resync_required\n", 2000) != kNpos);
+  CHECK_EQ(Json(field(controlData(lagging.text, "resync_required"), "reason")), Json("client_too_slow"));
+  CHECK(lagging.waitEnd(1000));
+  s.eng->hub().publish("probe", Json{{"value", "still following"}}, clock::wallUs());
+  CHECK(following.waitFor(eventLine(2), 2000) != kNpos);
+  CHECK_EQ(Json(field(eventData(following.text, 2), "value")), Json("still following"));
+  following.close();
+}
+
+EDT_TEST(http_expired_sessions_close_streams_and_refuse_further_operations) {
+  Setup setup;
+  setup.authLimits.sessionTtlUs = 400000;
+  Server s(setup);
+  s.login();
+  const std::string t = s.ticket("0");
+  Stream stream(s.port, "Host: " + s.host, t);
+  CHECK(stream.open());
+  CHECK(stream.waitFor(kReady, 2000) != kNpos);
+  CHECK(stream.waitFor("event: session_expired\n", 2500) != kNpos);
+  CHECK(stream.waitEnd(1000));
+  checkError(s.request("POST", "/api/v1/channels", channelBody("1")),
+             401, "session_expired", {s.token, t});
+  CHECK(field(s.eng->snapshot(0), "channels").empty());
+}
+
+EDT_TEST(http_sse_tickets_expire_and_shutdown_delivers_control_event) {
+  Setup setup;
+  setup.authLimits.ticketTtlUs = 100000;
+  Server s(setup);
+  s.login();
+  const std::string old = s.ticket("0");
+  sleepMs(150);
+  Stream expired(s.port, "Host: " + s.host, old);
+  checkError(expired.head, 401, "invalid_ticket", {old, s.token});
+  const std::string t = s.ticket("0");
+  Stream stream(s.port, "Host: " + s.host, t);
+  CHECK(stream.open() && stream.waitFor(kReady, 2000) != kNpos);
+  s.eng->shutdown();
+  CHECK(stream.waitFor("event: shutdown\n", 2000) != kNpos);
+  CHECK(stream.waitEnd(1000));
+  checkError(s.request("POST", "/api/v1/channels", channelBody("1")), 409, "shutting_down");
+}
+
+EDT_TEST_MAIN()
