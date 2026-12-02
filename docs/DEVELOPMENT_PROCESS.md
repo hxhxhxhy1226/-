@@ -168,8 +168,9 @@ node tools/test_browser.mjs `
 
 ### 6.1 版本号与资源同步
 
-1. 同步核对 `CMakeLists.txt`（`project(... VERSION X.Y.Z)`）、`src/native/app/app.rc`、`src/native/app/app.manifest`、`docs/API.md`、`README.md` 版本号一致。
-2. 确认所有文档、许可证与离线前端资源纳入 `CMakeLists.txt` 安装规则，开发服务器 `edt_dev_server.exe` 及所有测试程序严禁进入安装目录与 ZIP 包。
+1. **强制版本递增原则**：每次向用户交付功能新增、交互/UI 升级或问题修复时，必须遵循语义化版本（`MAJOR.MINOR.PATCH`）同步递增版本号（新增功能或整体 UI 升级递增 `MINOR`，缺陷修复或细节优化递增 `PATCH`），严禁沿用旧版本号重复覆盖打包。
+2. 同步核对 `CMakeLists.txt`（`project(... VERSION X.Y.Z)`）、`src/native/app/app.rc`、`src/native/app/app.manifest`、`docs/API.md`、`README.md`、`docs/VERIFICATION.md` 版本号一致。
+3. 确认所有文档、许可证与离线前端资源纳入 `CMakeLists.txt` 安装规则，开发服务器 `edt_dev_server.exe` 及所有测试程序严禁进入安装目录与 ZIP 包。
 
 ### 6.2 打包与完整性校验
 

@@ -2,11 +2,11 @@
 
 面向 Windows 10/11 x64 的嵌入式设备调试工具。C++17 原生后端负责串口、J-Link RTT、TCP、UDP、Modbus 交易和本机工程文件，系统默认浏览器提供离线 HTML/CSS/JavaScript 页面。产品运行不依赖 Qt、Electron、WebView、Node.js 或 npm。
 
-**当前版本为 0.2.0。** 点击通道栏底部的 **添加通道**，在两步式向导中选择 **串口**、**J-Link RTT**、**TCP 客户端/服务器** 或 **UDP** 并完成参数配置。RTT 支持 USB 直连 J-Link 与接入 IDE 已开启的 RTT 服务；终端提供全流式通道跨块 UTF-8 解码、15 ms 智能静默合包、自动 UTF-8/Hex 视图、关键字搜索、发送历史及实时字节计数。构建、回环测试及硬件验收状态见 [验证记录](docs/VERIFICATION.md)。
+**当前版本为 0.3.0。** 点击通道栏底部的 **添加通道**，在两步式向导中选择 **串口**、**J-Link RTT**、**TCP 客户端/服务器** 或 **UDP** 并完成参数配置。RTT 支持 USB 直连 J-Link 与接入 IDE 已开启的 RTT 服务；终端提供全流式通道跨块 UTF-8 解码、15 ms 智能静默合包、自动 UTF-8/Hex 视图、关键字搜索、发送历史及实时字节计数。构建、回环测试及硬件验收状态见 [验证记录](docs/VERIFICATION.md)。
 
 ## 直接使用
 
-完整解压 `EmbeddedDebugTerminal-0.2.0-win64.zip`，保留 EXE、`web/` 和 `licenses/` 的位置，双击 `EmbeddedDebugTerminal.exe`。升级时先从 Windows 通知区域退出旧版本，再启动新版 EXE。默认浏览器会打开调试页面。从通知区域图标可重新打开页面或退出程序。关闭标签和刷新页面不会自动关闭/重开设备，也不会重发上一条数据。
+完整解压 `EmbeddedDebugTerminal-0.3.0-win64.zip`，保留 EXE、`web/` 和 `licenses/` 的位置，双击 `EmbeddedDebugTerminal.exe`。升级时先从 Windows 通知区域退出旧版本，再启动新版 EXE。默认浏览器会打开调试页面。从通知区域图标可重新打开页面或退出程序。关闭标签和刷新页面不会自动关闭/重开设备，也不会重发上一条数据。
 
 详细参数、收发、Modbus 和工程读写步骤见 [使用说明](docs/GETTING_STARTED.md)。源码工作区中的现成 EXE 位于 `build-release/EmbeddedDebugTerminal.exe`，页面与许可证在同一构建目录。
 
@@ -38,7 +38,7 @@ ctest --test-dir build-release --output-on-failure --no-tests=error --parallel 3
 便携目录和 ZIP 使用同一组安装规则，包含 EXE、离线资源、许可证及文档，排除开发服务器和测试程序：
 
 ```powershell
-cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.2.0-win64
+cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.3.0-win64
 cpack --config build-release/CPackConfig.cmake -G ZIP -B release
 ```
 

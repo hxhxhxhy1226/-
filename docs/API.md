@@ -74,7 +74,7 @@
   "capabilities": {},
   "limits": {},
   "session": { "expiresAtUs": "…" },
-  "server": { "name": "EmbeddedDebugTerminal", "version": "0.2.0" },
+  "server": { "name": "EmbeddedDebugTerminal", "version": "0.3.0" },
   "serverTimeUs": "…"
 }
 ```
