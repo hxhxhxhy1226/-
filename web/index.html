@@ -67,6 +67,7 @@
         <span id="st-state" class="st-state" hidden><span id="st-icon" class="ico" aria-hidden="true">○</span> <span id="st-text">已停止</span></span>
         <span id="st-endpoint" class="st-endpoint mono" hidden></span>
         <span id="st-counters" class="st-counters mono" hidden></span>
+        <span id="action-note" class="action-note" aria-live="polite"></span>
         <span id="sync-note" class="sync-note" aria-live="polite" hidden></span>
       </div>
       <p id="st-reason" class="st-reason" hidden></p>
@@ -78,7 +79,6 @@
       <button type="button" id="btn-delete" class="danger-ghost" hidden>删除</button>
     </div>
     <p id="primary-reason" class="reason-line" hidden></p>
-    <p id="action-note" class="action-note" aria-live="polite"></p>
   </header>
 
   <section id="view-terminal" class="view view-terminal" aria-labelledby="h-terminal">
@@ -356,16 +356,32 @@
       <div class="fld wide">
         <label for="ch-port">端口</label>
         <div class="with-btn">
-          <input id="ch-port" class="mono" list="dl-ports" autocomplete="off" placeholder="COM3" aria-describedby="ch-port-note">
+          <input id="ch-port" class="mono" autocomplete="off" placeholder="例如 COM3" aria-describedby="ch-port-note">
           <button type="button" id="ch-refresh-ports">刷新串口</button>
         </div>
         <span id="ch-port-note" class="hint" aria-live="polite"></span>
-        <datalist id="dl-ports"></datalist>
+        <div id="ch-port-chips" class="port-chips" hidden></div>
       </div>
       <div class="fld">
         <label for="ch-baud">波特率</label>
-        <input id="ch-baud" class="mono" list="dl-baud" inputmode="numeric" autocomplete="off">
-        <datalist id="dl-baud"><option value="1200"></option><option value="2400"></option><option value="4800"></option><option value="9600"></option><option value="19200"></option><option value="38400"></option><option value="57600"></option><option value="115200"></option><option value="230400"></option><option value="460800"></option><option value="921600"></option></datalist>
+        <select id="ch-baud" class="mono">
+          <option value="1200">1200</option>
+          <option value="2400">2400</option>
+          <option value="4800">4800</option>
+          <option value="9600">9600</option>
+          <option value="19200">19200</option>
+          <option value="38400">38400</option>
+          <option value="57600">57600</option>
+          <option value="115200" selected>115200</option>
+          <option value="230400">230400</option>
+          <option value="460800">460800</option>
+          <option value="921600">921600</option>
+          <option value="1000000">1000000</option>
+          <option value="1500000">1500000</option>
+          <option value="2000000">2000000</option>
+          <option value="custom">自定义…</option>
+        </select>
+        <input id="ch-baud-custom" class="mono" inputmode="numeric" autocomplete="off" placeholder="输入自定义波特率，如 74880" aria-label="自定义波特率" hidden>
       </div>
       <div class="fld">
         <label for="ch-databits">数据位</label>
@@ -403,8 +419,19 @@
         </div>
         <div class="fld">
           <label for="ch-rtt-speed">接口速度（kHz）</label>
-          <input id="ch-rtt-speed" class="mono" list="dl-rtt-speeds" inputmode="numeric" autocomplete="off">
-          <datalist id="dl-rtt-speeds"><option value="1000"></option><option value="4000"></option><option value="8000"></option><option value="12000"></option><option value="20000"></option></datalist>
+          <select id="ch-rtt-speed" class="mono">
+            <option value="100">100</option>
+            <option value="500">500</option>
+            <option value="1000">1000</option>
+            <option value="2000">2000</option>
+            <option value="4000" selected>4000</option>
+            <option value="8000">8000</option>
+            <option value="12000">12000</option>
+            <option value="20000">20000</option>
+            <option value="50000">50000</option>
+            <option value="custom">自定义…</option>
+          </select>
+          <input id="ch-rtt-speed-custom" class="mono" inputmode="numeric" autocomplete="off" placeholder="输入自定义速度（kHz）" aria-label="自定义接口速度" hidden>
         </div>
         <div class="fld">
           <label for="ch-rtt-serial">探针序列号（可选）</label>

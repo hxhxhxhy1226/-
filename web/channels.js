@@ -115,6 +115,7 @@ function renderStatus() {
   const btn = $('btn-primary');
   btn.hidden = !ch;
   setText(btn, label);
+  btn.classList.toggle('stop-btn', sv.state === 'running');
   btn.setAttribute('aria-disabled', String(!action || !!lock || (ch && posting.has(ch.id))));
   $('primary-reason').hidden = !(ch && lock);
   setText($('primary-reason'), lock ? `⊘ ${lock}` : '');

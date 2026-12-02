@@ -345,6 +345,7 @@ await test('late POST responses cannot strand operation waiters after session ex
 });
 
 await test('a transient operation-result failure is recovered with GET only, without resending', async () => {
+  const originalFetch = globalThis.fetch;
   const originalTimeout = globalThis.setTimeout;
   const originalClear = globalThis.clearTimeout;
   const timers = new Map();
@@ -371,6 +372,7 @@ await test('a transient operation-result failure is recovered with GET only, wit
     ]);
   } finally {
     ops.abandonAll();
+    globalThis.fetch = originalFetch;
     globalThis.setTimeout = originalTimeout;
     globalThis.clearTimeout = originalClear;
   }
@@ -405,4 +407,31 @@ await test('sendbar updates placeholder per encoding and navigates send history 
   } finally {
     globalThis.requestAnimationFrame = priorRaf;
   }
+});
+
+await test('serial dialog supports preset and custom baud rates plus clickable port chips', async () => {
+  await get('btn-add-channel').fire('click');
+  assert.equal(get('ch-baud').value, '115200');
+  assert.equal(get('ch-baud-custom').hidden, true);
+  pending.shift()(response({ ports: [{ portName: 'COM12', friendlyName: 'USB-SERIAL CH340 (COM12)' }] }));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(get('ch-port-chips').hidden, false);
+  assert.equal(get('ch-port-chips').children.length, 1);
+  await get('ch-port-chips').children[0].fire('click');
+  assert.equal(get('ch-port').value, 'COM12');
+  get('ch-baud').value = 'custom';
+  await get('ch-baud').fire('change');
+  assert.equal(get('ch-baud-custom').hidden, false);
+  get('ch-baud-custom').value = '74880';
+  const saved = get('form-channel').fire('submit');
+  assert.equal(JSON.parse(requests.at(-1).init.body).settings.baudRate, 74880);
+  pending.shift()(response({ channel: { id: 'com12' } }, 201));
+  await saved;
+  // Editing restores non-standard baud rate into custom input cleanly.
+  openChannelDialog({ channel: { id: 'com12', type: 'serial', settings: { portName: 'COM12', baudRate: 74880, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none' } } });
+  assert.equal(get('ch-baud').value, 'custom');
+  assert.equal(get('ch-baud-custom').value, '74880');
+  assert.equal(get('ch-baud-custom').hidden, false);
+  await get('ch-cancel').fire('click');
+  select('a');
 });

@@ -1,12 +1,18 @@
 // channel-dialog.js: 添加/编辑通道 (docs/API.md §4, §5). The form repeats the server's
 // checks so most mistakes are caught before any request; the server stays authoritative
 // and the field path of its 400 invalid_field is mapped back to the matching control.
-import { $, option, intField } from './util.js';
+import { $, el, intField } from './util.js';
 import { api, seg, errorText } from './api.js';
 import { S, emit, select, isLocked } from './state.js';
 import { openDialog, closeDialog } from './dialogs.js';
 
 const TYPES = ['serial', 'jlinkRtt', 'tcpClient', 'tcpServer', 'udp'];
+const BAUD_PRESETS = new Set(['1200', '2400', '4800', '9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600', '1000000', '1500000', '2000000']);
+const RTT_SPEED_PRESETS = new Set(['100', '500', '1000', '2000', '4000', '8000', '12000', '20000', '50000']);
+const CUSTOM_FIELDS = {
+  'ch-baud': { presets: BAUD_PRESETS, input: 'ch-baud-custom' },
+  'ch-rtt-speed': { presets: RTT_SPEED_PRESETS, input: 'ch-rtt-speed-custom' },
+};
 const FIELDS = {
   serial: { portName: 'ch-port', baudRate: 'ch-baud', dataBits: 'ch-databits', parity: 'ch-parity', stopBits: 'ch-stopbits', flowControl: 'ch-flow' },
   tcpClient: { host: 'ch-host', port: 'ch-tport', connectTimeoutMs: 'ch-ctimeout' },
@@ -41,6 +47,27 @@ function showType() {
   for (const t of TYPES) $(`fs-${t}`).hidden = t !== type();
   $('ch-rtt-usb').hidden = $('ch-rtt-mode').value !== 'usb';
   $('ch-rtt-bridge').hidden = $('ch-rtt-mode').value !== 'bridge';
+  syncCustomInputs();
+}
+
+function syncCustomInputs() {
+  for (const [selId, cfg] of Object.entries(CUSTOM_FIELDS)) {
+    const customNode = $(cfg.input);
+    if (customNode) customNode.hidden = $(selId).value !== 'custom';
+  }
+}
+
+function setSelectOrCustom(selId, raw) {
+  const cfg = CUSTOM_FIELDS[selId];
+  const val = raw == null ? '' : String(raw);
+  const customNode = $(cfg.input);
+  if (cfg.presets.has(val)) {
+    $(selId).value = val;
+    if (customNode) customNode.value = '';
+  } else {
+    $(selId).value = 'custom';
+    if (customNode) customNode.value = val;
+  }
 }
 
 function fill(ch, opts) {
@@ -49,7 +76,10 @@ function fill(ch, opts) {
   for (const [t, fields] of Object.entries(FIELDS)) {
     const s = { ...DEFAULTS[t], ...(ch && fieldGroup() === t ? ch.settings : {}) };
     if (t === 'serial' && opts.portName) s.portName = opts.portName;
-    for (const [k, id] of Object.entries(fields)) $(id).value = s[k] == null ? '' : String(s[k]);
+    for (const [k, id] of Object.entries(fields)) {
+      if (CUSTOM_FIELDS[id]) setSelectOrCustom(id, s[k]);
+      else $(id).value = s[k] == null ? '' : String(s[k]);
+    }
   }
   $('ch-name').value = ch ? ch.displayName || '' : '';
 }
@@ -58,7 +88,12 @@ function fill(ch, opts) {
 function collect(t) {
   const f = FIELDS[t];
   const s = {};
-  const get = (k) => $(f[k]).value.trim();
+  const get = (k) => {
+    const id = f[k];
+    const cfg = CUSTOM_FIELDS[id];
+    if (cfg && $(id).value === 'custom') return $(cfg.input).value.trim();
+    return $(id).value.trim();
+  };
   const fail = (k, error) => { throw { field: `settings.${k}`, error }; };
   const int = (k, min, max, label) => {
     const r = intField(get(k), min, max, label);
@@ -123,7 +158,8 @@ function clearError() {
 function showError(field, text, t) {
   const box = $('ch-error');
   const key = field && field.startsWith('settings.') ? field.slice(9) : null;
-  const id = key === 'mode' ? 'ch-rtt-mode' : key ? (FIELDS[t] || {})[key] : COMMON[field];
+  let id = key === 'mode' ? 'ch-rtt-mode' : key ? (FIELDS[t] || {})[key] : COMMON[field];
+  if (id && CUSTOM_FIELDS[id] && $(id).value === 'custom') id = CUSTOM_FIELDS[id].input;
   const c = id ? $(id) : null;
   const label = c && c.labels && c.labels[0] ? c.labels[0].textContent.trim() : '';
   // The server names the field by its path ("settings.host：…"); show the form's label instead.
@@ -138,13 +174,26 @@ function showError(field, text, t) {
 
 async function refreshPorts() {
   const note = $('ch-port-note');
+  const chips = $('ch-port-chips');
   note.textContent = '正在刷新串口…';
   try {
     const { data } = await api('GET', '/serial-ports');
     const ports = data.ports || [];
-    $('dl-ports').replaceChildren(...ports.map((p) => option(p.portName, p.friendlyName || p.portName)));
-    note.textContent = ports.length ? `可选：${ports.map((p) => p.portName).join('、')}` : '未发现串口：检查连接线和驱动后再刷新';
-  } catch (e) { note.textContent = `✕ 刷新失败：${errorText(e)}`; }
+    if (chips) {
+      chips.hidden = !ports.length;
+      chips.replaceChildren(...ports.map((p) => el('button', {
+        type: 'button',
+        class: 'port-chip',
+        title: p.friendlyName || p.portName,
+        onclick: () => { $('ch-port').value = p.portName; clearError(); },
+      }, el('span', { class: 'mono', text: p.portName }),
+      p.friendlyName && p.friendlyName !== p.portName ? el('span', { class: 'chip-desc', text: p.friendlyName.replace(/\s*\(COM\d+\)\s*$/i, '') }) : null)));
+    }
+    note.textContent = ports.length ? `发现 ${ports.length} 个串口，点击可直接填入：` : '未发现串口：检查连接线和驱动后再刷新';
+  } catch (e) {
+    if (chips) chips.hidden = true;
+    note.textContent = `✕ 刷新失败：${errorText(e)}`;
+  }
 }
 
 async function submit(e) {
@@ -191,6 +240,13 @@ export function initChannelDialog() {
   $('form-channel').addEventListener('submit', submit);
   $('ch-type').addEventListener('change', () => { showType(); clearError(); if (type() === 'serial') refreshPorts(); });
   $('ch-rtt-mode').addEventListener('change', () => { showType(); clearError(); });
+  for (const [selId, cfg] of Object.entries(CUSTOM_FIELDS)) {
+    $(selId).addEventListener('change', () => {
+      syncCustomInputs();
+      clearError();
+      if ($(selId).value === 'custom' && $(cfg.input)) $(cfg.input).focus();
+    });
+  }
   $('ch-refresh-ports').addEventListener('click', refreshPorts);
   $('ch-cancel').addEventListener('click', () => closeDialog($('dlg-channel')));
 }
