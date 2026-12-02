@@ -16,27 +16,39 @@
 <aside id="drawer" class="drawer" aria-label="导航和通道">
   <nav class="nav" aria-label="功能" data-keep>
     <div class="drawer-head">
-      <span class="brand">嵌入式调试终端</span>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="currentColor"/><path d="M9 11l6 5-6 5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 21h6" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">嵌入式调试终端</span>
+          <span class="brand-sub">Serial · RTT · Modbus</span>
+        </span>
+      </div>
       <button type="button" id="btn-drawer-close" class="drawer-close">关闭菜单</button>
     </div>
     <ul class="nav-list">
-      <li><button type="button" id="nav-terminal" aria-current="page"><span class="ico" aria-hidden="true">▤</span>终端</button></li>
-      <li><button type="button" id="nav-modbus"><span class="ico" aria-hidden="true">⇄</span>Modbus</button></li>
-      <li><button type="button" id="nav-analysis"><span class="ico" aria-hidden="true">∑</span>数据分析</button></li>
-      <li><button type="button" id="nav-settings"><span class="ico" aria-hidden="true">⚙︎</span>设置</button></li>
+      <li><button type="button" id="nav-terminal" aria-current="page"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M4.5 6.5l2.5 2-2.5 2M8.5 10.5h3"/></svg><span>终端</span></button></li>
+      <li><button type="button" id="nav-modbus"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 5.5h11m-2.5-2.5l2.5 2.5-2.5 2.5M13.5 10.5h-11m2.5-2.5l-2.5 2.5 2.5 2.5"/></svg><span>Modbus</span></button></li>
+      <li><button type="button" id="nav-analysis"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 11V8M8 11V4.5M11.5 11V6.5"/></svg><span>数据分析</span></button></li>
+      <li><button type="button" id="nav-settings"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2"/></svg><span>设置</span></button></li>
     </ul>
   </nav>
   <section class="picker" aria-labelledby="picker-title">
     <div class="picker-head">
       <h2 id="picker-title">通道</h2>
-      <button type="button" id="btn-add-channel" class="small">＋ 添加通道</button>
+      <button type="button" id="btn-add-channel" class="small add-btn"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>添加通道</span></button>
     </div>
     <ul id="channel-list" class="channel-list" aria-label="通道列表"></ul>
     <div id="channel-empty" class="empty" hidden>
-      <p>还没有通道。插上串口后可刷新扫描，或点“添加通道”配置串口、J-Link RTT、TCP 或 UDP。</p>
-      <div class="row-actions">
-        <button type="button" id="btn-refresh-ports">刷新串口</button>
-        <button type="button" id="btn-add-channel-empty" class="primary">添加通道</button>
+      <div class="empty-card">
+        <div class="empty-art" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg></div>
+        <p class="empty-title">还没有通道</p>
+        <p class="empty-desc">插上串口可刷新扫描，或新建串口、J-Link RTT、TCP、UDP 通道。</p>
+        <div class="row-actions">
+          <button type="button" id="btn-refresh-ports" class="small">刷新串口</button>
+          <button type="button" id="btn-add-channel-empty" class="primary small">添加通道</button>
+        </div>
       </div>
       <p id="port-note" class="hint" aria-live="polite"></p>
       <ul id="port-list" class="port-list" aria-label="发现的串口"></ul>
@@ -45,7 +57,7 @@
 </aside>
 <main id="main" class="main">
   <header id="statusbar" class="statusbar">
-    <button type="button" id="btn-menu" class="menu-btn" aria-expanded="false" aria-controls="drawer" data-keep><span aria-hidden="true">☰</span> 菜单</button>
+    <button type="button" id="btn-menu" class="menu-btn" aria-expanded="false" aria-controls="drawer" data-keep><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><span>菜单</span></button>
     <div class="st-main">
       <div class="st-title">
         <h1 id="st-name" class="st-name">（未选择通道）</h1>
@@ -63,7 +75,7 @@
       <label id="peer-wrap" class="fld-inline" hidden>对端 <select id="peer-select"><option value="">无客户端</option></select></label>
       <button type="button" id="btn-primary" class="primary" aria-describedby="primary-reason" hidden>打开</button>
       <button type="button" id="btn-edit" hidden>编辑</button>
-      <button type="button" id="btn-delete" hidden>删除</button>
+      <button type="button" id="btn-delete" class="danger-ghost" hidden>删除</button>
     </div>
     <p id="primary-reason" class="reason-line" hidden></p>
     <p id="action-note" class="action-note" aria-live="polite"></p>
@@ -72,42 +84,51 @@
   <section id="view-terminal" class="view view-terminal" aria-labelledby="h-terminal">
     <div class="toolbar" data-keep>
       <h2 id="h-terminal" class="view-title" tabindex="-1">终端</h2>
-      <label class="fld-inline">通道 <select id="filter-channel"><option value="">全部通道</option></select></label>
-      <label class="fld-inline">方向 <select id="filter-dir"><option value="">全部方向</option><option value="rx">接收 RX</option><option value="tx">发送 TX</option></select></label>
-      <fieldset class="seg">
+      <label class="fld-inline"><span class="fld-tag">通道</span><select id="filter-channel" class="compact-sel"><option value="">全部通道</option></select></label>
+      <label class="fld-inline"><span class="fld-tag">方向</span><select id="filter-dir" class="compact-sel"><option value="">全部方向</option><option value="rx">接收 RX</option><option value="tx">发送 TX</option></select></label>
+      <fieldset class="seg seg-pill">
         <legend class="sr-only">报文显示方式</legend>
-        <label title="RTT 按 UTF-8 显示，其他通道按 Hex 显示"><input type="radio" name="term-view" value="auto" checked aria-label="自动，RTT 显示文本，其他通道显示 Hex"> 自动</label>
-        <label><input type="radio" name="term-view" value="hex"> Hex</label>
-        <label><input type="radio" name="term-view" value="text"> 文本 UTF-8</label>
+        <label title="RTT 按 UTF-8 显示，其他通道按 Hex 显示"><input type="radio" name="term-view" value="auto" checked aria-label="自动，RTT 显示文本，其他通道显示 Hex"><span>自动</span></label>
+        <label><input type="radio" name="term-view" value="hex"><span>Hex</span></label>
+        <label><input type="radio" name="term-view" value="text"><span>文本 UTF-8</span></label>
       </fieldset>
-      <label class="fld-inline"><span class="sr-only">搜索报文</span><input id="filter-search" class="search-input" type="search" placeholder="搜索日志…" autocomplete="off" spellcheck="false" aria-label="搜索报文"></label>
+      <label class="search-wrap"><svg class="svg-ico search-ico" aria-hidden="true" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span class="sr-only">搜索报文</span><input id="filter-search" class="search-input" type="search" placeholder="搜索日志…" autocomplete="off" spellcheck="false" aria-label="搜索报文"></label>
       <span class="spacer"></span>
-      <button type="button" id="btn-pause" aria-pressed="false">暂停滚动</button>
-      <button type="button" id="btn-clear">清屏</button>
+      <div class="toolbar-actions">
+        <button type="button" id="btn-pause" class="small" aria-pressed="false">暂停滚动</button>
+        <button type="button" id="btn-clear" class="small">清屏</button>
+      </div>
     </div>
     <p id="evicted-note" class="notice-line" hidden></p>
     <p id="pause-note" class="notice-line" hidden></p>
-    <div id="msglist" class="msglist" tabindex="0" role="log" aria-live="off" aria-label="报文"></div>
+    <div class="terminal-card">
+      <div class="msg-head" aria-hidden="true"><span>时间</span><span>通道</span><span>方向</span><span class="num">长度</span><span>数据内容</span></div>
+      <div id="msglist" class="msglist" tabindex="0" role="log" aria-live="off" aria-label="报文"></div>
+    </div>
     <section class="sendbar" aria-labelledby="h-send">
       <h3 id="h-send" class="sr-only">发送</h3>
       <div class="send-opts">
-        <fieldset class="seg">
+        <fieldset class="seg seg-pill">
           <legend class="sr-only">发送编码</legend>
-          <label><input type="radio" name="send-enc" value="hex" checked> Hex</label>
-          <label><input type="radio" name="send-enc" value="text"> 文本 UTF-8</label>
-          <label><input type="radio" name="send-enc" value="base64"> Base64</label>
+          <label><input type="radio" name="send-enc" value="hex" checked><span>Hex</span></label>
+          <label><input type="radio" name="send-enc" value="text"><span>文本 UTF-8</span></label>
+          <label><input type="radio" name="send-enc" value="base64"><span>Base64</span></label>
         </fieldset>
-        <label class="fld-inline">换行 <select id="send-newline"><option value="">无换行</option><option value="crlf">CRLF \r\n</option><option value="lf">LF \n</option><option value="cr">CR \r</option></select></label>
-        <label class="fld-inline">预设 <select id="send-preset"><option value="">（无预设）</option></select></label>
+        <label class="fld-inline"><span class="fld-tag">换行</span><select id="send-newline" class="compact-sel"><option value="">无换行</option><option value="crlf">CRLF \r\n</option><option value="lf">LF \n</option><option value="cr">CR \r</option></select></label>
+        <label class="fld-inline"><span class="fld-tag">预设</span><select id="send-preset" class="compact-sel"><option value="">（无预设）</option></select></label>
+        <span class="spacer"></span>
+        <span class="kbd-hint" aria-hidden="true"><kbd>Ctrl+Enter</kbd> 发送 · <kbd>Alt+↑/↓</kbd> 历史</span>
       </div>
       <div class="send-row">
         <label class="sr-only" for="send-data">发送内容</label>
         <textarea id="send-data" class="mono" rows="2" spellcheck="false" autocomplete="off" placeholder="Hex 字节，例如 01 03 00 00 00 02"></textarea>
-        <button type="button" id="send-btn" class="primary" aria-describedby="send-reason">发送</button>
+        <button type="button" id="send-btn" class="primary send-submit" aria-describedby="send-reason"><svg class="svg-ico" aria-hidden="true" viewBox="0 0 16 16"><path d="M2 8l11.5-5.2L10.3 14 7.7 9.4 2 8zM7.7 9.4L13.5 2.8"/></svg><span>发送</span></button>
       </div>
-      <p id="send-reason" class="reason-line" hidden></p>
-      <p id="send-preview" class="preview mono"></p>
-      <p id="send-result" class="result-line" aria-live="polite"></p>
+      <div class="send-foot">
+        <p id="send-preview" class="preview mono"></p>
+        <p id="send-reason" class="reason-line" hidden></p>
+        <p id="send-result" class="result-line" aria-live="polite"></p>
+      </div>
     </section>
   </section>
 
@@ -228,7 +249,7 @@
     </section>
     <section class="panel" aria-labelledby="h-an-wave">
       <h3 id="h-an-wave">波形</h3>
-      <p class="sub"><span aria-hidden="true">⊘ </span>首版未提供</p>
+      <p class="sub"><span aria-hidden="true">⊘ </span>当前版本未提供</p>
     </section>
   </section>
 
@@ -294,7 +315,7 @@
         <div class="kv"><dt>程序</dt><dd id="set-about-name">—</dd></div>
         <div class="kv"><dt>版本</dt><dd id="set-about-version" class="mono">—</dd></div>
         <div class="kv"><dt>实例</dt><dd id="set-about-instance" class="mono">—</dd></div>
-        <div class="kv"><dt>首版未提供</dt><dd id="set-caps">—</dd></div>
+        <div class="kv"><dt>当前未提供</dt><dd id="set-caps">—</dd></div>
       </dl>
       <p class="hint">Modbus 请求可使用串口（RTU）或 TCP 客户端。TCP 服务端支持被动观察，UDP 和 J-Link RTT 提供原始收发。</p>
       <h4>第三方组件</h4>

@@ -197,8 +197,10 @@ try {
     assert.equal(initial.capabilities.jlinkRtt, true);
     assert.equal(await page.locator('#btn-add-rtt').count(), 0);
     assert.ok(await page.locator('#btn-add-channel').isVisible());
+    await page.locator('#btn-refresh-ports').click();
+    await page.waitForFunction(() => /发现 \d+ 个串口|未发现串口/.test(document.querySelector('#port-note').textContent));
     await page.screenshot({ path: path.join(output, 'empty-light.png') });
-    return { browser: browser.version(), viewport: '1280×720', authentication: 'one-time code removed; event stream ready' };
+    return { browser: browser.version(), viewport: '1280×720', authentication: 'one-time code removed; event stream ready', serialScanOk: true };
   });
 
   let listenerId, peerA, peerB, peerABytes, peerBBytes, listenerPort, oldPeerId;
@@ -288,6 +290,7 @@ try {
     await page.locator('#ch-type').selectOption('jlinkRtt');
     assert.equal(await page.locator('#ch-type').inputValue(), 'jlinkRtt');
     assert.equal(await page.locator('#ch-rtt-mode').inputValue(), 'usb');
+    await page.screenshot({ path: path.join(output, 'channel-dialog-light.png') });
     await page.locator('#ch-save').click();
     assert.equal(await page.evaluate(() => document.activeElement.id), 'ch-rtt-device');
     await page.locator('#ch-rtt-mode').selectOption('bridge');
@@ -333,7 +336,43 @@ try {
     peer.end();
     await waitUntil(async () => (await runtimeOf(rttId)).state === 'stopped', 'RTT bridge EOF did not close');
     assert.equal((await runtimeOf(rttId)).stateReason.code, 'connection_closed');
-    return { unifiedAddChannelEntry: true, mode: 'bridge', rawBytesAtPeer: read().toString('hex'), splitUtf8Log: '温度 25°C', searchFiltered: true, eof: 'stopped', hardware: false };
+    // Verify stopped RTT channel can be edited and restores bridge settings cleanly.
+    await page.locator('#btn-edit').click();
+    await page.locator('#dlg-channel').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ch-type').inputValue(), 'jlinkRtt');
+    assert.equal(await page.locator('#ch-rtt-mode').inputValue(), 'bridge');
+    assert.equal(await page.locator('#ch-rtt-port').inputValue(), String(rttPort));
+    await page.locator('#ch-rtt-mode').selectOption('usb');
+    assert.ok(await page.locator('#ch-rtt-usb').isVisible());
+    await page.locator('#ch-rtt-mode').selectOption('bridge');
+    await page.locator('#ch-save').click();
+    await page.locator('#dlg-channel').waitFor({ state: 'hidden' });
+    // Verify UTF-8 + CRLF, Base64, Ctrl+Enter and Alt+Up/Down send history on a live channel.
+    const reconnected = once(rttPeerServer, 'connection');
+    await openSelected(rttId);
+    const [peer2] = await reconnected;
+    const read2 = collect(peer2);
+    await page.locator('input[name="send-enc"][value="text"]').check();
+    await page.locator('#send-newline').selectOption('crlf');
+    await page.locator('#send-data').fill('help');
+    await page.locator('#send-data').press('Control+Enter');
+    await waitBytes(read2, Buffer.from('help\r\n', 'utf8'));
+    await page.locator('#send-data').fill('draft');
+    await page.locator('#send-data').press('Alt+ArrowUp');
+    assert.equal(await page.locator('#send-data').inputValue(), 'help');
+    await page.locator('#send-data').press('Alt+ArrowDown');
+    assert.equal(await page.locator('#send-data').inputValue(), 'draft');
+    await page.locator('#send-newline').selectOption('');
+    await page.locator('input[name="send-enc"][value="base64"]').check();
+    await page.locator('#send-data').fill('AP9B');
+    await page.locator('#send-btn').click();
+    await waitBytes(read2, Buffer.concat([Buffer.from('help\r\n', 'utf8'), Buffer.from([0, 255, 65])]));
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await sleep(150);
+    await page.screenshot({ path: path.join(output, 'rtt-terminal-dark.png') });
+    await page.emulateMedia({ colorScheme: 'light' });
+    await closeSelected(rttId);
+    return { unifiedAddChannelEntry: true, mode: 'bridge', rawBytesAtPeer: read().toString('hex'), splitUtf8Log: '温度 25°C', searchFiltered: true, editAndHistoryOk: true, eof: 'stopped', hardware: false };
   });
 
   let udpId, udpPort;
@@ -411,6 +450,7 @@ try {
         if (responseMode === 'none') continue;
         let reply;
         if (responseMode === 'exception') reply = Buffer.from([adu[0], adu[1], 0, 0, 0, 3, adu[6], adu[7] | 128, 2]);
+        else if (adu[7] === 6) reply = Buffer.from(adu);
         else reply = Buffer.from([adu[0], adu[1], 0, 0, 0, 7, adu[6], 3, 4, 0, 10, 0, 20]);
         modbusPeer.write(reply.subarray(0, 5)); setTimeout(() => { if (!modbusPeer.destroyed) modbusPeer.write(reply.subarray(5)); }, 10);
       }
@@ -448,8 +488,13 @@ try {
     assert.match(confirmation, /Modbus 回环/); assert.match(confirmation, /1234/);
     await page.locator('#confirm-cancel').click(); await sleep(100);
     assert.equal(modbusChunks.length, before);
+    responseMode = 'normal';
+    await page.locator('#mb-send').click(); await page.locator('#dlg-confirm').waitFor({ state: 'visible' });
+    await page.locator('#confirm-ok').click();
+    await page.waitForFunction(() => document.querySelector('#mb-result').textContent.includes('匹配到设备响应'));
+    assert.equal(modbusChunks.length, before + 1);
     await page.locator('#mb-fc').selectOption('3');
-    return { confirmedTargetAndValueVisible: true, cancelledWriteBytes: 0 };
+    return { confirmedTargetAndValueVisible: true, cancelledWriteBytes: 0, confirmedWriteMatched: true };
   });
 
   await step('analysis_counters_filters_parsers_and_presets', async () => {

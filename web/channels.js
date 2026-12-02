@@ -89,6 +89,7 @@ function renderStatus() {
   setText($('st-name'), channelName(ch));
   setText($('st-summary'), ch ? `${TYPE_TEXT[ch.type] || ch.type} · ${channelSummary(ch)}` : '在通道栏选择或添加通道');
   $('st-state').hidden = !ch;
+  $('st-state').className = `st-state pill-${sv.state}`;
   $('st-icon').className = `ico st-${sv.state}`;
   setText($('st-icon'), sv.icon);
   setText($('st-text'), sv.text);
