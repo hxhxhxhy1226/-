@@ -4,13 +4,13 @@
 
 ## 1. 通用规则
 
-- JSON 一律 UTF-8。64 位整数（`eventId`、`projectRevision`、`savedRevision`、计数器）和微秒时间（以 `Us` 结尾的字段，UTC Unix 微秒）都是十进制字符串；页面用 `BigInt` 比较和换算，不经 `Number` 往返。端口、字节数（不超过 1 MiB）、站号、地址、功能码等小整数用 JSON 数字。
+- JSON 一律 UTF-8。64 位整数（`eventId`、`projectRevision`、`savedRevision`、`projectGeneration`、计数器）和微秒时间（以 `Us` 结尾的字段，UTC Unix 微秒）都是十进制字符串；页面用 `BigInt` 或精确字符串比较，不经 `Number` 往返。端口、字节数（不超过 1 MiB）、站号、地址、功能码等小整数用 JSON 数字。
 - `Host` 必须等于 `127.0.0.1:<端口>`，否则 `403 forbidden_host`。
 - `POST`、`PUT`、`DELETE`（含兑换和签票）必须带 `Origin: http://127.0.0.1:<端口>`；任何请求带了别的 `Origin` 都返回 `403 forbidden_origin`。服务不发送 CORS 头。
 - 除 `POST /session/exchange` 和 `GET /events` 外都要 `Authorization: Bearer <token>`：缺失或无效为 `401 unauthorized`，过期为 `401 session_expired`。
 - 有请求体时须 `Content-Type: application/json`，内容是一个 JSON 对象，编码后不超过 1 MiB（`413 payload_too_large`）。未知字段、缺少必填字段、类型不符（如 `"115200"`，或用 `1.0` 表示整数）都是 `400`。`open`、`close` 的请求体可为空。
-- 配置变更带 `expectedRevision`（字符串）。不等于当前修订时返回 `409 revision_conflict`，错误对象附当前 `projectRevision`。只有配置提交使 `projectRevision` 加 1；收发、打开、关闭和保存文件不改变它。
-- 打开、关闭、发送、Modbus 请求和工程读写创建操作对象。处理器最多等待 250 ms：期间到达终态返回 `200 {"operation": …}`，否则返回 `202 {"operation": …}`，只表示已入队，不表示成功。
+- 配置变更带 `expectedRevision`（字符串）。不等于当前修订时返回 `409 revision_conflict`，错误对象附当前 `projectRevision`。只有配置提交使 `projectRevision` 加 1；收发、打开、关闭、引脚控制和保存文件不改变它。
+- 打开、关闭、串口引脚控制、发送、Modbus 请求和工程读写创建操作对象。处理器最多等待 250 ms：期间到达终态返回 `200 {"operation": …}`，否则返回 `202 {"operation": …}`，只表示已入队，不表示成功。
 
 ### 错误
 
@@ -64,6 +64,7 @@
   "instanceId": "9f2c…",
   "eventId": "1520",
   "history": { "firstEventId": "1", "lastEventId": "1520" },
+  "projectGeneration": "1",
   "projectRevision": "7",
   "savedRevision": "5",
   "dirty": true,
@@ -74,21 +75,23 @@
   "capabilities": {},
   "limits": {},
   "session": { "expiresAtUs": "…" },
-  "server": { "name": "EmbeddedDebugTerminal", "version": "0.3.0" },
+  "server": { "name": "EmbeddedDebugTerminal", "version": "0.8.0" },
   "serverTimeUs": "…"
 }
 ```
 
 - `eventId` 是已分配的最大事件序号，没有事件时为 `"0"`；历史为空时 `firstEventId` 等于 `eventId` 加 1。
+- `projectGeneration` 为运行态十进制字符串，启动初值为 `"0"`，每次成功执行 `POST /projects/load` 时递增 1；`PUT /projects/settings` 与 `POST /projects/save` 不改变它，**且不写入工程 JSON 文件**。区别于 `projectRevision` / `savedRevision`，用于页面在事件缺口或同文件重载（同 `projectId`）后识别工程整体替换。
 - 程序启动时是空工程：`projectId` 为 `proj-` 加 8 位 hex，`projectName` 为空，修订 `"1"`，`savedRevision` 和 `projectFile` 为 `null`，`dirty` 为 `false`。
 - `dirty` 表示当前修订与最近一次加载或保存的修订不同。
-- `project` 是工程文件格式的配置（见 ARCHITECTURE.md “工程文件”），不含运行状态。
+- `project` 是工程文件格式的配置（见 ARCHITECTURE.md “工程文件”），不含运行状态（默认空 `multiSend` 省略该键）。
 - `operations` 列出全部未终结的操作。
 - `channels` 与 `project.channels` 同序，每项是该通道的运行状态：
 
 ```json
 { "id": "ch-1a2b3c4d", "state": "running", "stateReason": null,
   "endpoint": { "localAddress": "0.0.0.0", "localPort": 5020, "remoteAddress": null, "remotePort": null },
+  "modemLines": null,
   "peers": [ { "peerId": "p-3", "remoteAddress": "127.0.0.1", "remotePort": 50112, "connectedAtUs": "…" } ],
   "counters": { "rxBytes": "0", "txBytes": "0", "rxEvents": "0", "txEvents": "0" },
   "modbusBusy": false }
@@ -99,11 +102,12 @@
 | `state` | `stopped`、`opening`、`running`、`error`、`closing` |
 | `stateReason` | `{"code","message"}` 或 `null`。`error` 总有原因；TCP 客户端对端正常断开后为 `stopped` 加 `connection_closed`；用户关闭后为 `null` |
 | `endpoint` | 网络通道在 `running`、`closing` 时给出端点。tcpServer 给出实际监听端口，tcpClient 和桥接 RTT 给出解析后的远端，UDP 的远端为配置值或 `null`。串口和 USB 直连 RTT 为 `null` |
+| `modemLines` | 仅运行态串口给出 `{"dtr": true|false|null, "rts": true|false|null, "rtsControllable": bool}`；非串口或非 `running` 状态为 `null`。新开串口初始 `dtr=true`，无/软流控 `rts=true, rtsControllable=true`，硬件流控 `rts=false, rtsControllable=false`。控制进行中或结果未知的单个引脚置为 `null` |
 | `peers` | 仅 tcpServer 有，其他类型为空数组。`running` 时可为空，页面显示“无客户端” |
 | `counters` | 本实例累计的字节数和事件数（TX 只计本地确认写出的字节）。重开通道不清零，加载工程后归零 |
 | `modbusBusy` | 该通道有未终结的 Modbus 操作 |
 
-`capabilities` 描述首版提供的能力，页面据此显示或禁用入口：
+`capabilities` 描述当前版本提供的能力，页面据此显示或禁用入口：
 
 ```json
 { "channelTypes": ["serial", "tcpClient", "tcpServer", "udp", "jlinkRtt"],
@@ -111,10 +115,12 @@
   "modbusRequests": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null },
   "modbusObserve": { "serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null },
   "projectFiles": true,
-  "broadcast": false, "slaveSimulation": false, "loopSend": false, "periodicPoll": false,
+  "broadcast": false, "slaveSimulation": false, "loopSend": true, "periodicPoll": false,
   "autoReconnect": false, "scriptedWrite": false, "can": false, "jlinkRtt": true,
-  "waveform": false, "diskCapture": false }
+  "waveform": true, "diskCapture": false }
 ```
+
+> `loopSend: true`、`waveform: true` 表示页面已提供原始单条/多条定时循环与实时波形示波器；`periodicPoll: false` 仍表示不提供 Modbus 自动周期轮询，不应与原始指令循环混为一谈。
 
 `limits` 给出服务端限额，页面不得自行放宽：
 
@@ -145,10 +151,10 @@
 | `tcpClient` | `host`（主机名或 IP，≤253 字符）、`port`（1–65535）、`connectTimeoutMs`（1–60000） |
 | `tcpServer` | `localAddress`（IP 字面量，如 `127.0.0.1`、`0.0.0.0`、`::`）、`localPort`（0–65535，0 为系统分配） |
 | `udp` | `localAddress`、`localPort`，以及成对出现的 `remoteAddress`（主机名或 IP）和 `remotePort`（1–65535）。不设远端时只收不发 |
-| `jlinkRtt`，USB | `mode: "usb"`、`device`（1–128 个字符，以英文字母或数字开头，其余允许英文字母、数字及 `_.+-`）、`interface`（`SWD` 或 `JTAG`）、`speedKHz`（1–100000）、`connectTimeoutMs`（1–60000）。可选 `serialNumber` 为 1–10 位十进制字符串，数值 1–4294967295 |
-| `jlinkRtt`，已有服务 | `mode: "bridge"`、`host`、`port`、`connectTimeoutMs`。后三项规范与 `tcpClient` 一致。页面预填 `127.0.0.1`、`19021`、`3000` |
+| `jlinkRtt`，USB | `mode: "usb"`、`device`（1–128 个字符，以英文字母或数字开头，其余允许英文字母、数字及 `_.+-`）、`interface`（`SWD` 或 `JTAG`）、`speedKHz`（1–100000）、`connectTimeoutMs`（1–60000）。可选 `serialNumber` 为 1–10 位十进制字符串，数值 1–4294967295；可选 `rttAddress` 为 `0x<1-8位Hex>` 控制块地址或 `0x<起始地址> 0x<非零长度>` 搜索区间 |
+| `jlinkRtt`，已有服务 | `mode: "bridge"`、`host`、`port`、`connectTimeoutMs`。后三项规范与 `tcpClient` 一致，可选 `rttAddress` 规范同 USB 模式。页面预填 `127.0.0.1`、`19021`、`3000` |
 
-- RTT 接入模式各自校验字段。除 USB 模式的探针序列号和 UDP 远端外，表中各模式的字段均为必填。`displayName` 最多 200 个字符，可为空。校验失败返回 `400 invalid_field`，`field` 如 `settings.device`。
+- RTT 接入模式各自校验字段。除 USB 模式的探针序列号、RTT 控制块地址（`rttAddress`）和 UDP 远端外，表中各模式的字段均为必填。`displayName` 最多 200 个字符，可为空。校验失败返回 `400 invalid_field`，`field` 如 `settings.device`。
 - `POST /channels`：创建通道，返回 `201 {"channel": {"id","displayName","type","settings"}, "projectRevision"}`。ID 为 `ch-` 加 8 位 hex，初始状态 `stopped`。超过 32 个通道返回 `429 quota_exceeded`。
 - `PUT /channels/{id}`：整体替换定义（可以改类型），只允许 `stopped`，否则 `409 invalid_state`。返回 `200 {"channel", "projectRevision"}`。新定义与已绑定的解析不相容时返回 `400 invalid_field`，须先解除绑定。内容不变也算一次提交。
 - `DELETE /channels/{id}?expectedRevision=7`：只允许 `stopped`。返回 `200 {"projectRevision"}`。绑定该通道的预设和筛选改为不绑定，该通道的解析被删除，选中该通道的 `uiState` 被清空。
@@ -168,9 +174,28 @@
 
 - 打开失败：通道进入 `error`，open 操作为 `failed`，两者原因相同。打开成功：`result` 为 `{"endpoint": …}`。
 - tcpClient 只有连接建立后才是 `running`。对端正常断开（EOF）时通道回到 `stopped` 并带原因 `connection_closed`；连接错误时进入 `error`。服务不自动重连。
-- RTT 桥接沿用 tcpClient 的打开与关闭语义，直接读写 RTT 端口的原始字节。USB 打开要求成功连接目标并接入该 Commander 的 RTT 端口。缺少已安装的 Commander 返回 `jlink_not_found`，目标连接失败返回 `rtt_connect_failed`，等待超时返回 `connect_timeout`。运行时丢失 USB 会话返回 `device_lost`。工程加载后由用户手动打开。
+- RTT 桥接沿用 tcpClient 的打开与关闭语义，自动剥离 SEGGER RTT Telnet 握手横幅后直接读写通道 0 的原始字节；若该端口已被其他客户端连接，返回 `rtt_busy`。USB 打开要求成功连接目标并接入该 Commander 的 RTT 端口。缺少已安装的 Commander 返回 `jlink_not_found`，目标连接失败返回 `rtt_connect_failed`，等待超时返回 `connect_timeout`。运行时丢失 USB 会话返回 `device_lost`。工程加载后由用户手动打开。
 - 关闭超时：close 操作为 `failed`（`close_timeout`），通道进入 `error`，操作系统可能仍在使用的内存不提前释放。再次关闭只清理状态。
-- 原因代码：`port_not_found`、`port_busy`、`unsupported_settings`（驱动不支持该参数，不会自动改参数）、`access_denied`、`device_lost`、`host_not_found`、`connect_timeout`、`connection_refused`、`network_unreachable`、`connection_closed`、`connection_reset`、`address_in_use`、`address_not_available`、`io_error`（附系统说明）、`close_timeout`。
+- 原因代码：`port_not_found`、`port_busy`、`unsupported_settings`（驱动不支持该参数，不会自动改参数）、`access_denied`、`device_lost`、`control_timeout`（串口引脚控制 I/O 未能有界结束）、`jlink_not_found`、`rtt_connect_failed`、`rtt_busy`、`host_not_found`、`connect_timeout`、`connection_refused`、`network_unreachable`、`connection_closed`、`connection_reset`、`address_in_use`、`address_not_available`、`io_error`（附系统说明）、`close_timeout`。
+
+### 6.1 串口引脚控制（DTR / RTS）
+
+`POST /channels/{id}/lines` 不改变工程修订，不需要 `expectedRevision`。
+
+```json
+{ "dtr": false, "rts": true }
+```
+
+- 请求体必须为 JSON 对象，仅允许 `dtr`、`rts` 两个字段且至少提供其一，值必须为 JSON 布尔值；未知字段、空对象或非布尔类型返回 `400 invalid_request`。
+- 通道不存在返回 `404 not_found`；非串口通道返回 `501 unsupported`；通道非 `running` 状态返回 `409 invalid_state`。
+- 串口启用 RTS/CTS 硬件流控（`rtsControllable=false`）时，任何包含 `rts` 的请求（含 `{dtr, rts}` 组合请求）在触碰 DTR 之前即整笔返回 `400 invalid_field`（`field: "rts"`），绝不手动覆盖 RTS。
+- 沿用异步操作契约：返回 `200 {"operation": …}` 或 `202 {"operation": …}`，操作 `kind` 为 `serialLines`，与同一通道的打开、写入、关闭由通道 worker 串行执行；**所有 `serialLines` 操作的 `bytesWritten` 恒为 `null`**（无论成功、失败或排队后取消）。
+- 执行语义：
+  - 组合请求按先 DTR 后 RTS 分项执行，并在两项之间重新检查当前通道是否仍为同一运行实例；关闭或设备丢失会阻止第二项，但不会回滚已确认的 DTR。
+  - 开始控制某一引脚前先将该引脚状态置为 `null` 并发布 `channel.lines`，仅在 HAL 确认后恢复为目标布尔值；普通错误或异常后受影响引脚保持 `null`（未知）。
+  - 全部请求引脚均已确认、但完成期间通道已关闭或替换时，操作仍可返回 `succeeded`，但 `result.modemLines` 为 `null`，不发布过时的运行态引脚值；`failed` / `cancelled` 的 `result` 均为 `null`。
+  - 遇到 `device_lost` 或不可恢复的 `control_timeout` 时，若仍属当前 `running` 实例则转入既有 `Error` 与清理流程；用户关闭中断返回 `cancelled`（若未决取消超时则关闭返回 `close_timeout` 并保留未决 `OVERLAPPED` / 事件 / 句柄不释放）。
+- `modemLines` 表示本地驱动控制 API 的确认结果，不构成电气电平测量证明。
 
 ## 7. 原始发送
 
@@ -254,9 +279,9 @@
   "result": { "requestedBytes": 5, "bytesWritten": 5 }, "error": null }
 ```
 
-- `kind`：`open`、`close`、`send`、`modbus`、`projectLoad`、`projectSave`。工程操作的 `channelId` 为 `null`。
+- `kind`：`open`、`close`、`serialLines`、`send`、`modbus`、`projectLoad`、`projectSave`。工程操作的 `channelId` 为 `null`。
 - `state`：`queued` → `running` → `succeeded`、`failed` 或 `cancelled`，每个操作只进入一次终态。用户关闭通道、程序退出、取消文件对话框得到 `cancelled`；I/O 或校验失败得到 `failed`。
-- `bytesWritten`：`send` 和 `modbus` 到达终态时给出；未结束或无法确定时为 `null`；其他类型总是 `null`。
+- `bytesWritten`：`send` 和 `modbus` 到达终态时给出；未结束或无法确定时为 `null`；`serialLines` 及其他类型总是 `null`。
 - `error`：`{"code", "message", …附加}` 或 `null`。`result`：成功时的结果，部分失败（如 Modbus 异常）也可能带结果，否则为 `null`。
 - 终态结果保留 10 分钟，最多 4096 条，超出时最早的先删除。全局未终结操作最多 64 个，每个通道排队最多 16 个，超出返回 `429 quota_exceeded`。
 - 事件缺口或实例变化后查不到的操作，页面显示“结果未知”，不自动重发。
@@ -294,14 +319,15 @@
 | `type` | 其余字段 |
 |---|---|
 | `data` | `channelId`、`direction`（`rx`/`tx`）、`byteCount`、`data`（base64）、`operationId`（仅 tx）。tcpServer 另有 `peerId`、`remoteAddress`、`remotePort`；UDP 另有 `remoteAddress`、`remotePort`（rx 为来源，tx 为目的）和 `truncated`（仅 rx）。零长度数据报的 `byteCount` 为 0 |
-| `channel.state` | `channelId`、`state`、`previousState`、`stateReason`、`endpoint` |
+| `channel.state` | `channelId`、`state`、`previousState`、`stateReason`、`endpoint`、`modemLines` |
+| `channel.lines` | `channelId`、`modemLines`（仅运行态串口引脚变化/置未知时产生） |
 | `peer.connected` | `channelId`、`peer`（同快照 `peers` 的一项） |
 | `peer.disconnected` | `channelId`、`peerId`、`reason`（`{"code","message"}`） |
 | `peer.rejected` | `channelId`、`remoteAddress`、`remotePort`、`reason`（已有 16 个对端时新连接被立即关闭） |
 | `line.error` | `channelId`、`errors`（`framing`、`parity`、`overrun`、`rxOverflow`、`break` 中的若干项） |
 | `operation` | `operation`（同第 9 节）；创建时和每次状态变化各一条 |
 | `modbus.frame` | 见下文 |
-| `project.updated` | `cause`（`channel.created`、`channel.updated`、`channel.deleted`、`settings`、`load`）、`channelId`（通道类原因才有）、`projectRevision`、`savedRevision`、`dirty`、`projectFile`、`project`、`channels`（全部运行状态） |
+| `project.updated` | `cause`（`channel.created`、`channel.updated`、`channel.deleted`、`settings`、`load`）、`channelId`（通道类原因才有）、`projectGeneration`、`projectRevision`、`savedRevision`、`dirty`、`projectFile`、`project`、`channels`（全部运行状态） |
 | `project.saved` | `projectRevision`、`savedRevision`、`dirty`、`projectFile` |
 
 一次读取不等于一帧：`data` 事件按到达的块记录原始字节，Modbus 分帧另由 `modbus.frame` 报告。
@@ -329,19 +355,27 @@
 
 ### 设置
 
-`PUT /projects/settings` 带 `expectedRevision`，以及 `projectName`、`presets`、`filters`、`parsers`、`uiState` 中至少一项。给出的列表整体替换旧列表。返回 `200 {"projectRevision"}`，并产生 `project.updated`（`cause` 为 `settings`）。通道运行时也可以修改。页面只在保存工程前写入 `uiState`。
+`PUT /projects/settings` 带 `expectedRevision`，以及 `projectName`、`presets`、`filters`、`parsers`、`multiSend`、`uiState` 中至少一项。给出的字段整体替换旧值。返回 `200 {"projectRevision"}`，并产生 `project.updated`（`cause` 为 `settings`）。该接口仅更新后端内存工程，须随后调用 `POST /projects/save` 才会原子落盘。通道运行时也可以修改；页面只在保存工程前写入 `uiState`。
 
 ```json
 { "expectedRevision": "7",
   "presets": [ { "id": "pre-1", "name": "握手", "encoding": "hex", "data": "00 FF 41 0D 0A", "channelId": "ch-1a2b3c4d" } ],
   "filters": [ { "id": "flt-1", "name": "只看接收", "direction": "rx" } ],
   "parsers": [ { "id": "par-1", "channelId": "ch-1a2b3c4d", "protocol": "modbusRtu" } ],
+  "multiSend": { "hexMode": true, "appendNewline": false, "appendChecksum": true, "numpadShortcut": false,
+                 "periodMs": 1000, "activePage": 0,
+                 "pages": [ [ { "enabled": true, "name": "查状态", "data": "AA 55 C9 01 01" } ] ] },
   "uiState": { "selectedChannelId": "ch-1a2b3c4d" } }
 ```
 
 - 预设、筛选和解析的 ID 由页面生成，在各自列表内唯一，规则同通道 ID（非空，最多 128 个字符，无控制字符，无 `/`）。
 - 预设：`encoding` 为 `hex`、`base64` 或 `text`，数据必须能解码，解码后不超过 1 MiB。
 - 解析：`modbusRtu` 只能绑定 8 数据位的串口，`modbusTcp` 只能绑定 tcpClient 或 tcpServer；每个通道最多一个解析。
+- 可选 `multiSend` 配置（保持工程 `schemaVersion: 1` 与旧版工程逐字节兼容）：
+  - 顶层传 `"multiSend": null` 可清空为规范空配置；规范空配置序列化时省略 `"multiSend"` 键。
+  - 内部字段必须严格匹配类型（不接受 `null` 代替缺省，不接受浮点/字符串/布尔伪装整数，拒绝未知字段）：`hexMode`（默认 `true`）、`appendNewline`（`false`）、`appendChecksum`（`false`）、`numpadShortcut`（`false`）、`periodMs`（整数 `10`–`3600000`，默认 `1000`）、`activePage`（整数 `0`–`19` 且须小于页数，默认 `0`）、`pages`（最多 20 页，每页 1–10 槽位；每槽含 `enabled` 布尔、`name` ≤100 个 Unicode 码点且合法 UTF-8、`data` ≤65536 个 UTF-8 字节且合法 UTF-8，允许保存编辑中的未完整 Hex 草稿，发送时再严格解码）。
+  - `pages` 为空数组或省略时，仅允许其余字段全为默认值（`hexMode=true`、其余开关 `false`、`periodMs=1000`、`activePage=0`），否则返回 `400 invalid_field`，避免接受非默认配置后又因空配置省略掉。
+  - 全量 `PUT /projects/settings` 请求体（含字段名、`expectedRevision` 与 JSON 转义字符）仍受全局 1 MiB（`maxJsonBodyBytes`）上限约束。
 - 所有 `channelId` 引用必须指向存在的通道；可选引用可以省略或为 `null`。
 
 ### 加载
@@ -352,7 +386,7 @@
 2. 通过后弹出系统“打开”对话框，返回 `202`，操作 `kind` 为 `projectLoad`。
 3. 用户取消：`cancelled`。读取或校验失败：`failed`，`error.code` 为 `io_error`、`too_large`、`invalid_json` 或 `invalid_project`（带 `field`，如 `channels[0].settings.stopBits`）。
 4. 文件先校验成临时模型；提交前再次核对修订和通道状态，不符时 `failed`（`revision_conflict` 或 `invalid_state`）。
-5. 成功：一次性替换整个工程，修订加 1，`savedRevision` 等于新修订，`dirty` 为 `false`，所有通道为 `stopped`、计数器归零，产生 `project.updated`（`cause` 为 `load`）。`result` 为 `{"projectFile", "projectRevision"}`。
+5. 成功：一次性替换整个工程，运行态 `projectGeneration` 加 1，修订加 1，`savedRevision` 等于新修订，`dirty` 为 `false`，所有通道为 `stopped`、计数器归零，产生 `project.updated`（`cause` 为 `load`）。`result` 为 `{"projectFile", "projectRevision"}`。
 6. 任何失败或取消都保留原工程不变。
 
 ### 保存
@@ -387,12 +421,14 @@ Cross-Origin-Resource-Policy: same-origin
 
 | 通道状态 | 文字 |
 |---|---|
-| `stopped` | 已停止 |
-| `opening` | 正在打开 |
-| `running` | 运行中（tcpServer 没有对端时加“无客户端”） |
-| `error` | 错误，并显示原因和“关闭后可重试” |
-| `closing` | 正在关闭 |
+| `stopped` | 未连接 |
+| `opening` | 正在连接 |
+| `running` | 已连接（tcpServer 没有对端时加“无客户端”） |
+| `error` | 连接异常，并显示原因和“关闭后可重试” |
+| `closing` | 正在断开 |
 
 - 结果只在收到终态后显示，如“本地已写 N 字节”“匹配到设备响应”；`202` 只显示“已排队”。
-- 发送按钮禁用时显示原因：“首版不支持”“会话已过期”“同步中”“通道未运行”“请选择对端”“未设置远端，只能接收”“Modbus 交易进行中”。
+- 发送按钮禁用时显示原因：“首版不支持”“会话已过期”“同步中”“通道未运行”“请选择对端”“未设置远端，只能接收”“Modbus 交易进行中”“自动发送任务进行中，请先停止”“上一笔发送尚未结束”。
+- 文件分包发送进度仅累计合法的本地 `bytesWritten` 下限；若遇 `null`/缺失/非法计数，界面保留已知下限并标注存在未知结果、停止后续分包且绝不补发；点击“停止”只阻止未来分包，不撤回已受理写入。
+- 波形示波器仅消费所选监听通道的 `rx` 事件，按 TCP `peerId` / UDP 来源地址端口隔离残帧（最多 128 个来源 LRU，FireWater 残行 8 KiB / JustFloat 68 B 候选 / CustomFrame ≤256 B，历史环 5000 点 × 16 通道）；暂停保持流边界同步但不入环，CSV 时间戳取自完成帧的 RX 事件 UTC 毫秒而非设备逐点采样时钟；底部快捷调参始终发往当前选中的发送通道/对端。
 - 状态同时用文字和图标表示，不只靠红绿颜色区分。

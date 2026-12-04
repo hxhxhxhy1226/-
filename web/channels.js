@@ -1,27 +1,38 @@
-// channels.js: channel picker column and the connection status bar (ARCHITECTURE.md
-// #ui 页面层级/可操作状态, docs/API.md §4–§6, §13). Opening and closing are explicit
-// user actions; results are shown only once the operation is terminal.
-import { $, el, svgEl, option, fmtCount, onFrame } from './util.js';
+// channels.js: channel picker column, Hero status bar, terminal stat strip & footer bar
+// (ARCHITECTURE.md #ui 页面层级/可操作状态, docs/API.md §4–§6, §13).
+// Opening and closing are explicit user actions; results are shown only once terminal.
+import { $, el, svgEl, option, big, fmtCount, onFrame, toast } from './util.js';
 import { api, seg, errorText } from './api.js';
-import { S, on, emit, channels, channelById, runtime, select, sendLock, isLocked } from './state.js';
+import { S, on, emit, channels, channelById, runtime, select, sendLock, isLocked, channelErrors, channelFrameRate } from './state.js';
 import { TYPE_TEXT, TYPE_ICON_SHAPES, NEXT_STEP, channelName, channelSummary, channelChips, stateView, hostPort } from './labels.js';
 import { track } from './ops.js';
 import { confirmDialog } from './dialogs.js';
 import { openChannelDialog } from './channel-dialog.js';
 
-const PRIMARY = { stopped: ['打开', 'open'], opening: ['取消打开', 'close'], running: ['关闭', 'close'], error: ['关闭', 'close'], closing: ['正在关闭…', null] };
+const PRIMARY = {
+  stopped: ['建立连接', 'open'],
+  opening: ['取消连接', 'close'],
+  running: ['断开连接', 'close'],
+  error: ['关闭清理', 'close'],
+  closing: ['正在断开…', null],
+};
 const items = new Map();    // channelId -> list item nodes
 const notes = new Map();    // channelId -> last action result
 const peerSel = new Map();  // channelId -> peerId chosen by the user (never automatic)
 const posting = new Set();
-let statusIconType = '';
-let statusChipsKey = '';
 
 const setText = (node, t) => { if (node && node.textContent !== t) node.textContent = t; };
-const render = onFrame(() => { renderList(); renderStatus(); refocusAfterDelete(); });
+const render = onFrame(() => { renderList(); renderStatus(); renderStatStripAndFooter(); refocusAfterDelete(); });
 
 function renderTypeIcon(box, chType) {
   box.replaceChildren(svgEl('0 0 24 24', TYPE_ICON_SHAPES[chType] || TYPE_ICON_SHAPES.serial));
+}
+
+function splitBytes(v) {
+  const n = big(v);
+  if (n >= 1048576n) return [(Number(n) / 1048576).toFixed(2), 'MB'];
+  if (n >= 1024n) return [(Number(n) / 1024).toFixed(1), 'KB'];
+  return [n.toLocaleString('zh-CN'), 'B'];
 }
 
 // A deleted channel takes its 删除 button with it, so keyboard focus would fall back to
@@ -46,25 +57,28 @@ export function selectedPeer(id) {
 
 function makeItem(id) {
   const typeIco = el('span', { class: 'ch-type-ico', 'aria-hidden': 'true' });
+  const dot = el('span', { class: 'st-dot', 'aria-hidden': 'true' });
+  const icoWrap = el('span', { class: 'ch-ico-wrap' }, typeIco, dot);
   const nm = el('span', { class: 'nm' });
-  const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-  const typeLbl = el('span', { class: 'ch-type-lbl' });
-  const stLbl = el('span', { class: 'ch-st-lbl' });
-  const rxVal = el('b', { class: 'rx-c', text: '0' });
-  const txVal = el('b', { class: 'tx-c', text: '0' });
-  const top = el('span', { class: 'ch-top' }, typeIco, nm, dot);
-  const meta = el('span', { class: 'ch-meta' }, typeLbl, stLbl);
-  const mini = el('span', { class: 'mini-stat mono' },
-    el('span', {}, 'RX ', rxVal, ' B'),
-    el('span', {}, 'TX ', txVal, ' B'));
-  const btn = el('button', { type: 'button', class: 'chan ch-card', onclick: () => select(id) }, top, meta, mini);
-  return { li: el('li', {}, btn), btn, typeIco, nm, dot, typeLbl, stLbl, rxVal, txVal, renderedType: '' };
+  const params = el('span', { class: 'ch-pr mono' });
+  const info = el('span', { class: 'ch-info' }, nm, params);
+  const framesVal = el('b', { text: '0' });
+  const rate = el('span', { class: 'ch-rate mono' }, framesVal, '帧');
+  const btn = el('button', {
+    type: 'button',
+    class: 'chan ch-card',
+    onclick: () => {
+      select(id);
+      emit('channelActivate', id);
+    },
+  }, icoWrap, info, rate);
+  return { li: el('li', {}, btn), btn, typeIco, dot, nm, params, framesVal, renderedType: '' };
 }
 
 function renderList() {
   const list = $('channel-list');
   const all = channels();
-  setText($('ch-count'), `${all.length} 个`);
+  setText($('ch-count'), String(all.length));
   for (const [id, it] of items) if (!channelById(id)) { it.li.remove(); items.delete(id); }
   all.forEach((ch, i) => {
     let it = items.get(ch.id);
@@ -76,15 +90,14 @@ function renderList() {
       renderTypeIcon(it.typeIco, ch.type);
     }
     const sv = stateView(ch, runtime(ch.id));
-    const c = S.counters.get(ch.id);
+    const c = S.counters.get(ch.id) || {};
+    const totalFrames = big(c.rxEvents) + big(c.txEvents);
     it.btn.className = `chan ch-card card-${sv.state}`;
-    it.dot.className = `dot dot-${sv.state}`;
+    it.btn.title = `${channelName(ch)} · ${TYPE_TEXT[ch.type] || ch.type} · ${sv.text}`;
+    it.dot.className = `st-dot dot-${sv.state}`;
     setText(it.nm, channelName(ch));
-    setText(it.typeLbl, TYPE_TEXT[ch.type] || ch.type);
-    it.stLbl.className = `ch-st-lbl st-${sv.state}`;
-    setText(it.stLbl, `${sv.icon} ${sv.text}`);
-    setText(it.rxVal, fmtCount(c && c.rxBytes));
-    setText(it.txVal, fmtCount(c && c.txBytes));
+    setText(it.params, channelSummary(ch) || TYPE_TEXT[ch.type] || ch.type);
+    setText(it.framesVal, fmtCount(totalFrames));
     if (ch.id === S.selectedChannelId) it.btn.setAttribute('aria-current', 'true');
     else it.btn.removeAttribute('aria-current');
   });
@@ -110,56 +123,63 @@ function renderPeers(ch, rt) {
 }
 
 function renderStatus() {
+  const all = channels();
   const ch = channelById(S.selectedChannelId);
   const rt = ch ? runtime(ch.id) : null;
   const sv = stateView(ch, rt);
-  const stIcoBox = $('st-type-icon');
-  if (stIcoBox) {
-    stIcoBox.hidden = !ch;
-    if (ch && statusIconType !== ch.type) {
-      statusIconType = ch.type;
-      stIcoBox.className = `ch-type-ico st-type-ico ico-${ch.type}`;
-      renderTypeIcon(stIcoBox, ch.type);
-    } else if (!ch) {
-      statusIconType = '';
-    }
-  }
+
+  const curCard = $('cur-card');
+  if (curCard) curCard.hidden = !all.length;
+
   setText($('st-name'), channelName(ch));
-  const chipsBox = $('st-chips');
-  if (chipsBox) {
-    chipsBox.hidden = !ch;
-    if (ch) {
-      const chips = channelChips(ch);
-      const nextKey = chips.join('\0');
-      if (statusChipsKey !== nextKey) {
-        statusChipsKey = nextKey;
-        chipsBox.replaceChildren(...chips.map((t) => el('span', { class: 'chip mono', text: t })));
-      }
-    } else {
-      statusChipsKey = '';
-      chipsBox.replaceChildren();
-    }
-  }
   const summaryNode = $('st-summary');
   if (summaryNode) {
-    summaryNode.hidden = !!ch && !!chipsBox;
-    setText(summaryNode, ch ? `${TYPE_TEXT[ch.type] || ch.type} · ${channelSummary(ch)}` : '在通道栏选择或添加通道');
+    setText(summaryNode, ch ? `${TYPE_TEXT[ch.type] || ch.type} · ${channelSummary(ch)}` : '在左侧通道栏选择或添加通道');
   }
+
+  // Update terminal toolbar compact channel identity (.term-id)
+  const termId = $('term-id');
+  if (termId) {
+    termId.hidden = !ch;
+    if (ch) {
+      const termDot = $('term-id-dot');
+      if (termDot) termDot.className = `dot dot-${sv.state}`;
+      const s = ch.settings || {};
+      const shortName = ch.type === 'serial' && s.portName
+        ? s.portName
+        : channelName(ch);
+      setText($('term-id-name'), shortName);
+      termId.title = `${channelName(ch)} · ${channelSummary(ch)}`;
+      const pill = $('term-id-pill');
+      if (pill) {
+        const chipText = channelChips(ch)[0] || channelSummary(ch);
+        const dup = !chipText || shortName.includes(chipText);
+        pill.hidden = dup;
+        setText(pill, dup ? '' : chipText);
+      }
+    }
+  }
+
   $('st-state').hidden = !ch;
-  $('st-state').className = `st-state pill-${sv.state}`;
-  $('st-icon').className = `ico st-${sv.state}`;
+  $('st-state').className = `st-state state-${sv.state}`;
+  const stDot = $('st-dot');
+  if (stDot) stDot.className = `dot dot-${sv.state}`;
+  $('st-icon').className = `ico sr-only st-${sv.state}`;
   setText($('st-icon'), sv.icon);
   setText($('st-text'), sv.text);
+
   const reason = rt && rt.stateReason;
   let rText = '';
   if (ch && reason && sv.state === 'error') rText = `原因：${reason.message || reason.code}。${NEXT_STEP[reason.code] || ''}关闭后可重试。`;
   else if (ch && reason && sv.state === 'stopped') rText = `上次停止：${reason.message || reason.code}`;
   $('st-reason').hidden = !rText;
   setText($('st-reason'), rText);
+
   const ep = rt && rt.endpoint;
   const epText = ep ? `本地 ${hostPort(ep.localAddress, ep.localPort)}${ep.remoteAddress ? ` · 远端 ${hostPort(ep.remoteAddress, ep.remotePort)}` : ''}` : '';
   $('st-endpoint').hidden = !epText;
   setText($('st-endpoint'), epText);
+
   const counterNode = $('st-counters');
   if (counterNode) {
     const c = ch ? S.counters.get(ch.id) : null;
@@ -173,18 +193,88 @@ function renderStatus() {
       }
     }
   }
+
+  const linesWrap = $('modem-lines');
+  if (linesWrap) {
+    linesWrap.hidden = ch?.type !== 'serial';
+    for (const line of ['dtr', 'rts']) {
+      const btn = $(`btn-${line}`), lines = rt?.modemLines;
+      const managedRts = line === 'rts' && lines && !lines.rtsControllable;
+      const known = typeof lines?.[line] === 'boolean';
+      const blocked = sendLock() || rt?.state !== 'running' || !lines || !known || posting.has(ch?.id) || managedRts;
+      btn.disabled = !!blocked;
+      if (known) btn.setAttribute('aria-pressed', String(lines[line])); else btn.removeAttribute('aria-pressed');
+      btn.textContent = `${line.toUpperCase()} ${!lines ? '—' : managedRts ? '流控' : !known ? '未知' : lines[line] ? 'ON' : 'OFF'}`;
+      btn.title = managedRts ? 'RTS/CTS 硬件流控接管此引脚' : lines && !known
+        ? '引脚电平尚未确认或结果未知；请等待操作结果，必要时关闭并重开串口'
+        : '切换引脚可能复位或改变设备运行状态';
+    }
+  }
   renderPeers(ch, rt);
   const [label, action] = PRIMARY[sv.state] || PRIMARY.stopped;
   const lock = sendLock();
+  const isStop = sv.state === 'running' || sv.state === 'error' || sv.state === 'opening';
+  const disabledStr = String(!action || !!lock || (ch && posting.has(ch.id)));
+
   const btn = $('btn-primary');
   btn.hidden = !ch;
-  setText(btn, label);
-  btn.classList.toggle('stop-btn', sv.state === 'running');
-  btn.setAttribute('aria-disabled', String(!action || !!lock || (ch && posting.has(ch.id))));
+  if ($('btn-primary-text')) setText($('btn-primary-text'), label);
+  else setText(btn, label);
+  btn.classList.toggle('on', isStop);
+  btn.classList.toggle('off', !isStop);
+  btn.classList.toggle('stop-btn', isStop);
+  btn.classList.toggle('btn-red', isStop);
+  btn.classList.toggle('btn-green', !isStop);
+  btn.setAttribute('aria-disabled', disabledStr);
+
+  const mobBtn = $('btn-mob-conn');
+  if (mobBtn) {
+    mobBtn.hidden = !ch;
+    setText(mobBtn, label);
+    mobBtn.classList.toggle('btn-red', isStop);
+    mobBtn.classList.toggle('btn-green', !isStop);
+    mobBtn.setAttribute('aria-disabled', disabledStr);
+  }
+
   $('primary-reason').hidden = !(ch && lock);
   setText($('primary-reason'), lock ? `⊘ ${lock}` : '');
   $('btn-edit').hidden = $('btn-delete').hidden = !(ch && sv.state === 'stopped');
   setText($('action-note'), (ch && notes.get(ch.id)) || '');
+}
+
+function renderStatStripAndFooter() {
+  const all = channels();
+  let totRx = 0n;
+  let totTx = 0n;
+  let online = 0;
+  for (const ch of all) {
+    const c = S.counters.get(ch.id);
+    if (c) { totRx += big(c.rxBytes); totTx += big(c.txBytes); }
+    const rt = runtime(ch.id);
+    if (rt && rt.state === 'running') online++;
+  }
+  const footDot = $('foot-dot');
+  if (footDot) footDot.className = `dot ${online ? 'dot-running' : ''}`;
+  setText($('foot-online'), `${online} 个通道在线`);
+  setText($('foot-rx'), fmtCount(totRx));
+  setText($('foot-tx'), fmtCount(totTx));
+
+  const ch = channelById(S.selectedChannelId);
+  const c = ch ? S.counters.get(ch.id) : null;
+  const [rxVal, rxUnit] = splitBytes(ch ? (c && c.rxBytes) : totRx);
+  const [txVal, txUnit] = splitBytes(ch ? (c && c.txBytes) : totTx);
+  setText($('stat-rx-val'), rxVal);
+  setText($('stat-rx-unit'), rxUnit);
+  setText($('stat-tx-val'), txVal);
+  setText($('stat-tx-unit'), txUnit);
+  const rate = ch ? channelFrameRate(ch.id) : all.reduce((s, x) => s + channelFrameRate(x.id), 0);
+  const err = ch ? channelErrors(ch.id) : all.reduce((s, x) => s + channelErrors(x.id), 0);
+  setText($('stat-rate-val'), fmtCount(rate));
+  const errNode = $('stat-err-val');
+  if (errNode) {
+    setText(errNode, fmtCount(err));
+    errNode.classList.toggle('has-err', err > 0);
+  }
 }
 
 function note(id, text) { notes.set(id, text); render(); }
@@ -203,11 +293,15 @@ async function primary() {
   const action = (PRIMARY[(runtime(ch.id) || {}).state || 'stopped'] || [])[1];
   if (!action) return;
   posting.add(ch.id);
-  note(ch.id, action === 'open' ? '正在提交打开…' : '正在提交关闭…');
+  note(ch.id, action === 'open' ? '正在提交连接…' : '正在提交断开…');
   try {
     const { status, data } = await api('POST', `/channels/${seg(ch.id)}/${action}`);
     if (status === 202) note(ch.id, '已排队');
-    track(data.operation, (op) => note(ch.id, opText(action, op)));
+    track(data.operation, (op) => {
+      const txt = opText(action, op);
+      note(ch.id, txt);
+      if (op && op.state === 'succeeded') toast(action === 'open' ? `${channelName(ch)} 已连接` : `${channelName(ch)} 已断开`);
+    });
   } catch (e) {
     note(ch.id, `✕ ${action === 'open' ? '打开' : '关闭'}失败：${errorText(e)}`);
   } finally {
@@ -227,6 +321,7 @@ async function remove() {
   try {
     await api('DELETE', `/channels/${seg(ch.id)}?expectedRevision=${seg(S.projectRevision)}`);
     deletedId = ch.id;
+    toast(`已删除通道 ${channelName(ch)}`);
     render();
   } catch (e) { note(ch.id, `✕ 删除失败：${errorText(e)}`); }
 }
@@ -243,8 +338,26 @@ async function refreshPorts() {
   } catch (e) { setText($('port-note'), `✕ 刷新失败：${errorText(e)}`); }
 }
 
+async function toggleLine(line) {
+  const ch = channelById(S.selectedChannelId), rt = ch && runtime(ch.id);
+  if (!ch || posting.has(ch.id) || sendLock() || rt?.state !== 'running' || !rt.modemLines
+      || typeof rt.modemLines[line] !== 'boolean' || (line === 'rts' && !rt.modemLines.rtsControllable)) return;
+  posting.add(ch.id);
+  try {
+    const { data } = await api('POST', `/channels/${seg(ch.id)}/lines`, { [line]: !rt.modemLines[line] });
+    track(data.operation, op => {
+      posting.delete(ch.id);
+      note(ch.id, op?.state === 'succeeded' ? `${line.toUpperCase()} 已设置` : `引脚设置未完成：${op?.error?.message || '结果未知'}`);
+    });
+  } catch (e) { posting.delete(ch.id); note(ch.id, errorText(e)); }
+  render();
+}
+
 export function initChannels() {
+  $('btn-dtr')?.addEventListener('click', () => toggleLine('dtr'));
+  $('btn-rts')?.addEventListener('click', () => toggleLine('rts'));
   $('btn-primary').addEventListener('click', primary);
+  if ($('btn-mob-conn')) $('btn-mob-conn').addEventListener('click', primary);
   $('btn-delete').addEventListener('click', remove);
   $('btn-edit').addEventListener('click', () => { const ch = channelById(S.selectedChannelId); if (ch) openChannelDialog({ channel: ch }); });
   for (const id of ['btn-add-channel', 'btn-add-channel-empty']) $(id).addEventListener('click', () => openChannelDialog({}));
@@ -253,6 +366,6 @@ export function initChannels() {
     if (e.target.value) peerSel.set(S.selectedChannelId, e.target.value); else peerSel.delete(S.selectedChannelId);
     emit('peerSelect', S.selectedChannelId);
   });
-  for (const t of ['project', 'runtime', 'selection', 'sync', 'counters']) on(t, render);
+  for (const t of ['project', 'runtime', 'selection', 'sync', 'counters', 'metrics']) on(t, render);
   render();
 }

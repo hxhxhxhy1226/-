@@ -157,6 +157,7 @@ void Engine::Impl::runLoad(ProjectJob& job, std::unique_lock<std::mutex>& lock) 
   runtimes = std::move(next);
   project = std::move(loaded);
   ++revision;
+  ++projectGeneration;
   savedRevision = baseline = revision;
   projectFile = std::move(info);
   emit("project.updated", projectUpdated("load", ""));
@@ -215,12 +216,12 @@ ApiResult Engine::updateSettings(const Json& body) {
   if (d.shuttingDown) return toResult(shuttingDownError());
   if (!body.is_object()) return toResult(invalidRequest("", "请求体应为 JSON 对象"));
   if (auto k = firstUnknown(body, {"expectedRevision", "projectName", "presets", "filters",
-                                   "parsers", "uiState"}))
+                                   "parsers", "multiSend", "uiState"}))
     return toResult(invalidRequest(*k, *k + "：未知字段"));
   if (auto e = d.checkRevision(body)) return toResult(*e);
   if (body.size() < 2)
     return toResult(invalidRequest(
-        "", "至少需要修改 projectName、presets、filters、parsers、uiState 中的一项"));
+        "", "至少需要修改 projectName、presets、filters、parsers、multiSend、uiState 中的一项"));
   // applySettingsUpdate() validates the lists and their references to the channels and
   // changes `next` only when everything is valid. Running channels read parser bindings
   // from the project, so a binding change applies to the next frame.

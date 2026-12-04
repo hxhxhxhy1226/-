@@ -14,16 +14,31 @@ export function emit(topic, payload) {
   }
 }
 
+const SERIES_LEN = 60;
+const ERROR_FRAME_STATUS = new Set(['crc_error', 'malformed', 'unparsed', 'stale']);
+
 export const S = {
   instanceId: null,
   lastEventId: 0n,          // last processed numbered event (BigInt)
   project: null,            // project document (file format)
   projectRevision: '0',
+  projectDocumentRevision: '0', // includes validated settings acknowledged by HTTP
+  projectEpoch: 0,         // increments on load / backend replacement; guards async drafts
+  serverProjectGeneration: null,
+  snapshotSerial: 0,       // local counter: catches POST replies delayed across a resync
   savedRevision: null,
   dirty: false,
   projectFile: null,
   runtimes: new Map(),      // channelId -> runtime object
   counters: new Map(),      // channelId -> {rxBytes, txBytes, rxEvents, txEvents} as BigInt
+  errors: new Map(),        // channelId -> local observed error frame/line count
+  frameStamps: new Map(),   // channelId -> recent event timestamps (ms) for frames/min
+  throughput: {             // 60-second real-time throughput history (B/s)
+    rx: new Array(SERIES_LEN).fill(0),
+    tx: new Array(SERIES_LEN).fill(0),
+    curRx: 0,
+    curTx: 0,
+  },
   channelMap: new Map(),    // channelId -> channel config (O(1) lookup)
   operations: new Map(),    // operationId -> latest operation object
   capabilities: {},
@@ -41,6 +56,61 @@ export const channels = () => (S.project ? S.project.channels : []);
 export const channelById = (id) => S.channelMap.get(id) || channels().find((c) => c.id === id) || null;
 export const runtime = (id) => S.runtimes.get(id) || null;
 export const isLocked = () => S.sync === 'expired' || S.sync === 'shutdown' || S.sync === 'nosession';
+
+export function channelErrors(id) {
+  return S.errors.get(id) || 0;
+}
+
+export function totalErrors() {
+  let sum = 0;
+  for (const n of S.errors.values()) sum += n;
+  return sum;
+}
+
+export function channelFrameRate(id) {
+  const arr = S.frameStamps.get(id);
+  if (!arr || !arr.length) return 0;
+  const cutoff = Date.now() - 60000;
+  let i = 0;
+  while (i < arr.length && arr[i] < cutoff) i++;
+  if (i > 0) arr.splice(0, i);
+  return arr.length;
+}
+
+function recordError(channelId) {
+  if (!channelId) return;
+  S.errors.set(channelId, (S.errors.get(channelId) || 0) + 1);
+  emit('metrics', channelId);
+}
+
+function recordFrameStamp(channelId) {
+  if (!channelId) return;
+  let arr = S.frameStamps.get(channelId);
+  if (!arr) { arr = []; S.frameStamps.set(channelId, arr); }
+  const now = Date.now();
+  arr.push(now);
+  if (arr.length > 5000) arr.splice(0, arr.length - 5000);
+}
+
+// Called once per second from app.js (never auto-started at import time so Node tests exit cleanly).
+export function tickThroughput() {
+  S.throughput.rx.push(S.throughput.curRx);
+  S.throughput.tx.push(S.throughput.curTx);
+  if (S.throughput.rx.length > SERIES_LEN) S.throughput.rx.shift();
+  if (S.throughput.tx.length > SERIES_LEN) S.throughput.tx.shift();
+  S.throughput.curRx = 0;
+  S.throughput.curTx = 0;
+  emit('metrics', null);
+}
+
+function resetMetrics() {
+  S.errors.clear();
+  S.frameStamps.clear();
+  S.throughput.rx.fill(0);
+  S.throughput.tx.fill(0);
+  S.throughput.curRx = 0;
+  S.throughput.curTx = 0;
+}
 
 export function setSync(next) {
   if (isLocked() || S.sync === next) return;
@@ -66,19 +136,45 @@ export function sendLock() {
 function setRuntimes(list) {
   S.runtimes = new Map();
   S.counters = new Map();
+  const validIds = new Set();
   for (const rt of list || []) {
+    validIds.add(rt.id);
     S.runtimes.set(rt.id, { ...rt, peers: Array.isArray(rt.peers) ? [...rt.peers] : [] });
     const c = rt.counters || {};
     S.counters.set(rt.id, { rxBytes: big(c.rxBytes), txBytes: big(c.txBytes), rxEvents: big(c.rxEvents), txEvents: big(c.txEvents) });
   }
+  for (const id of [...S.errors.keys()]) if (!validIds.has(id)) S.errors.delete(id);
+  for (const id of [...S.frameStamps.keys()]) if (!validIds.has(id)) S.frameStamps.delete(id);
 }
 
+// A settings response may precede its SSE event. Never send a later edit with an
+// older revision merely because that older event was delivered after the response.
+export function advanceProjectRevision(revision) {
+  if (!/^\d+$/.test(String(revision))) return;
+  if (big(revision) > big(S.projectRevision)) {
+    S.projectRevision = String(revision);
+    S.dirty = true;
+  }
+}
+export function confirmSettings(patch, revision) {
+  if (!S.project || !/^\d+$/.test(String(revision))) return;
+  if (big(revision) < big(S.projectDocumentRevision)) return;
+  S.project = { ...S.project, ...patch };
+  if (patch.multiSend === null) delete S.project.multiSend;
+  S.projectDocumentRevision = String(revision);
+  advanceProjectRevision(revision);
+  S.dirty = true;
+  emit('project', { cause: 'settingsConfirmed', projectRevision: String(revision) });
+}
 function setProject(src, preferFileSelection) {
+  if (!preferFileSelection && big(src.projectRevision) < big(S.projectDocumentRevision)) return;
   S.project = src.project;
+  S.projectDocumentRevision = String(src.projectRevision);
   S.channelMap = new Map((S.project && Array.isArray(S.project.channels) ? S.project.channels : []).map((c) => [c.id, c]));
-  S.projectRevision = src.projectRevision;
+  if (preferFileSelection) S.projectRevision = String(src.projectRevision);
+  else advanceProjectRevision(src.projectRevision);
   S.savedRevision = src.savedRevision ?? null;
-  S.dirty = !!src.dirty;
+  S.dirty = !!src.dirty || big(S.projectRevision) > big(src.projectRevision);
   S.projectFile = src.projectFile ?? null;
   const fileSel = S.project.uiState && S.project.uiState.selectedChannelId;
   if (preferFileSelection && channelById(fileSel)) S.selectedChannelId = fileSel;
@@ -105,7 +201,14 @@ function refreshModbusBusy(channelId) {
 
 // Returns true when the snapshot belongs to a different backend instance.
 export function applySnapshot(snap) {
+  S.snapshotSerial++;
   const instanceChanged = S.instanceId !== null && S.instanceId !== snap.instanceId;
+  const generation = snap.projectGeneration == null ? null : String(snap.projectGeneration);
+  const projectChanged = generation !== null && S.serverProjectGeneration !== null && generation !== S.serverProjectGeneration;
+  const identityChanged = S.project !== null && S.project.projectId !== snap.project?.projectId;
+  if (S.instanceId === null || instanceChanged || projectChanged || identityChanged) S.projectEpoch++;
+  S.serverProjectGeneration = generation;
+  if (instanceChanged) resetMetrics();
   S.instanceId = snap.instanceId;
   S.lastEventId = big(snap.eventId);
   S.capabilities = snap.capabilities || {};
@@ -113,11 +216,11 @@ export function applySnapshot(snap) {
   S.server = snap.server || null;
   S.sessionExpiresAtUs = (snap.session && snap.session.expiresAtUs) || null;
   S.serverTimeUs = snap.serverTimeUs || null;
-  setProject(snap, S.project === null || instanceChanged);
+  setProject(snap, S.project === null || instanceChanged || projectChanged || identityChanged);
   setRuntimes(snap.channels);
   S.operations = new Map();
   for (const op of snap.operations || []) storeOperation(op);
-  emit('project', { cause: 'snapshot' });
+  emit('project', { cause: 'snapshot', projectRevision: snap.projectRevision, instanceChanged, projectChanged, projectEpoch: S.projectEpoch });
   emit('selection', S.selectedChannelId);
   return instanceChanged;
 }
@@ -127,10 +230,14 @@ export function applyEvent(ev) {
   switch (ev.type) {
     case 'data': {
       const c = S.counters.get(ev.channelId);
+      const countNum = Number(ev.byteCount || 0);
       if (c) {
         const n = BigInt(ev.byteCount || 0);
         if (ev.direction === 'rx') { c.rxBytes += n; c.rxEvents += 1n; } else { c.txBytes += n; c.txEvents += 1n; }
       }
+      if (ev.direction === 'rx') S.throughput.curRx += countNum;
+      else S.throughput.curTx += countNum;
+      recordFrameStamp(ev.channelId);
       emit('data', ev);
       emit('counters', ev.channelId);
       break;
@@ -140,7 +247,13 @@ export function applyEvent(ev) {
       rt.state = ev.state;
       rt.stateReason = ev.stateReason ?? null;
       rt.endpoint = ev.endpoint ?? null;
+      rt.modemLines = ev.modemLines ?? null;
       if (ev.state === 'stopped' || ev.state === 'error') rt.peers = [];
+      emit('runtime', ev.channelId);
+      break;
+    case 'channel.lines':
+      if (!rt) break;
+      rt.modemLines = ev.modemLines ?? null;
       emit('runtime', ev.channelId);
       break;
     case 'peer.connected':
@@ -154,15 +267,26 @@ export function applyEvent(ev) {
       emit('peer', ev);
       break;
     case 'peer.rejected': emit('peer', ev); break;
-    case 'line.error': emit('lineError', ev); break;
+    case 'line.error':
+      recordError(ev.channelId);
+      emit('lineError', ev);
+      break;
     case 'operation':
       storeOperation(ev.operation);
-      if (ev.operation.kind === 'modbus' && ev.operation.channelId) refreshModbusBusy(ev.operation.channelId);
+      if (ev.operation.kind === 'modbus' && ev.operation.channelId) {
+        refreshModbusBusy(ev.operation.channelId);
+        if (ev.operation.state === 'failed') recordError(ev.operation.channelId);
+      }
       emit('operation', ev.operation);
       break;
-    case 'modbus.frame': emit('frame', ev); break;
+    case 'modbus.frame':
+      if (ERROR_FRAME_STATUS.has(ev.status)) recordError(ev.channelId);
+      emit('frame', ev);
+      break;
     case 'project.updated': {
       const before = S.selectedChannelId;
+      if (ev.cause === 'load') { S.projectEpoch++; resetMetrics(); }
+      if (ev.projectGeneration != null) S.serverProjectGeneration = String(ev.projectGeneration);
       setProject(ev, ev.cause === 'load');
       setRuntimes(ev.channels);
       emit('project', ev);
@@ -170,9 +294,9 @@ export function applyEvent(ev) {
       break;
     }
     case 'project.saved':
-      S.projectRevision = ev.projectRevision;
+      advanceProjectRevision(ev.projectRevision);
       S.savedRevision = ev.savedRevision ?? null;
-      S.dirty = !!ev.dirty;
+      S.dirty = !!ev.dirty || big(S.projectRevision) > big(ev.projectRevision);
       S.projectFile = ev.projectFile ?? null;
       emit('project', ev);
       break;

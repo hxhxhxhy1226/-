@@ -1,66 +1,103 @@
-# 嵌入式多协议调试终端
+<div align="center">
 
-面向 Windows 10/11 x64 的嵌入式设备调试工具。C++17 原生后端负责串口、J-Link RTT、TCP、UDP、Modbus 交易和本机工程文件，系统默认浏览器提供离线 HTML/CSS/JavaScript 页面。产品运行不依赖 Qt、Electron、WebView、Node.js 或 npm。
+<img src="docs/assets/logo.svg" width="128" height="128" alt="LinkScope 图标">
 
-**当前版本为 0.3.0。** 点击通道栏底部的 **添加通道**，在两步式向导中选择 **串口**、**J-Link RTT**、**TCP 客户端/服务器** 或 **UDP** 并完成参数配置。RTT 支持 USB 直连 J-Link 与接入 IDE 已开启的 RTT 服务；终端提供全流式通道跨块 UTF-8 解码、15 ms 智能静默合包、自动 UTF-8/Hex 视图、关键字搜索、发送历史及实时字节计数。构建、回环测试及硬件验收状态见 [验证记录](docs/VERIFICATION.md)。
+# LinkScope 嵌入式调试助手
 
-## 直接使用
+**让串口、RTT、网络与波形联调同屏合一，让繁琐切换更少。**
 
-完整解压 `EmbeddedDebugTerminal-0.3.0-win64.zip`，保留 EXE、`web/` 和 `licenses/` 的位置，双击 `EmbeddedDebugTerminal.exe`。升级时先从 Windows 通知区域退出旧版本，再启动新版 EXE。默认浏览器会打开调试页面。从通知区域图标可重新打开页面或退出程序。关闭标签和刷新页面不会自动关闭/重开设备，也不会重发上一条数据。
+Windows C++17 原生服务独占底层硬件通信，系统浏览器提供零外部依赖的离线工作台。<br>
+点击左侧通道即刻直切接收页面，RTT 日志五色分级高亮，收发每一字节真实可核。
 
-详细参数、收发、Modbus 和工程读写步骤见 [使用说明](docs/GETTING_STARTED.md)。源码工作区中的现成 EXE 位于 `build-release/EmbeddedDebugTerminal.exe`，页面与许可证在同一构建目录。
+![version](https://img.shields.io/badge/version-0.8.0-0969da)
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0969da)
+![Backend](https://img.shields.io/badge/C%2B%2B17-Native%20Win32-1a7f37)
+![Channels](https://img.shields.io/badge/Serial%20%C2%B7%20RTT-TCP%20%C2%B7%20UDP%20%C2%B7%20Modbus-0969da)
+![Waveform](https://img.shields.io/badge/VOFA%2B-实时波形-1a7f37)
+![Stars](https://img.shields.io/github/stars/hxhxhxhy1226/-?style=flat&color=0969da)
 
-## 当前功能
+[下载源码 ZIP](../../archive/refs/heads/main.zip) · [快速开始](#快速开始) · [功能亮点](#功能亮点) · [使用指南](docs/GETTING_STARTED.md) · [开发与验证](docs/VERIFICATION.md)
 
-| 工作流 | 当前行为 |
+</div>
+
+---
+
+## 功能亮点
+
+LinkScope 面向**嵌入式固件开发与现场多协议联调**，由 Windows C++17 原生服务与离线 Web 工作台协同工作。你在浏览器统一管理多路通信通道、帧校验、批量下发与实时波形，原生服务独占设备句柄并保证收发字节透明可核。
+
+| 功能 | 你可以直接得到 |
 |---|---|
-| 连接设备 | SetupAPI/注册表串口枚举和独占配置；TCP 客户端、服务端监听及独立对端；UDP 数据报来源和边界。 |
-| J-Link RTT | 在两步式“添加通道”弹窗中选择 `J-Link RTT` 类型；USB 模式调用本机 SEGGER J-Link Commander，桥接模式连接已有 RTT Telnet 端口（通常为 `127.0.0.1:19021`）。使用 RTT 通道 0 双向收发，支持跨块 UTF-8 日志与 Hex 核对。 |
-| 收发与分析 | Hex、UTF-8、Base64 手动发送与动态输入提示；`Alt+↑/↓` 发送历史；最终字节预览；流式通道跨包 UTF-8 解码与可控短时合包（UDP 严格保持独立报文边界）；按通道、方向和关键字筛选；状态栏与分析页 KPI 卡片实时统计 RX/TX 字节与帧数。终端最多 2000 行。 |
-| Modbus | RTU/TCP 八种常用功能码的构造、分帧和手动请求；区分预览、正常匹配、异常、超时、迟到、重复、CRC/格式错误和归属不明。写请求先确认。 |
-| 工程文件 | 名称、通道、预设、筛选和解析的校验、加载及原子保存。保存限定 NTFS/ReFS；失败保留旧文件，加载不会打开设备。 |
-| 页面与桌面 | 默认跟随系统亮/暗主题并支持活动栏手动切换记忆、键盘焦点和窄窗菜单；Windows 原生文件对话框、通知区域入口、单实例及退出清理。 |
+| **左侧通道一键直切** | 点击左侧通道栏图标或卡片，直接联动切换当前通道与终端接收视图，告别再去顶部筛选栏二次选择的繁琐操作；仍保留「全部通道」混排时间线视图。 |
+| **J-Link RTT 五色日志** | 支持 USB 探针直连（自动定位本机 `JLink.exe`、自动启动内核、支持控制块地址/区间）与 Telnet 桥接；接收文本自动按 `I/`（蓝）、`D/`（绿）、`W/`（橙黄）、`E/`（红）及其他前缀（紫）分级着色。 |
+| **串口与网络全通道** | SetupAPI 串口枚举、自定义波特率、运行态 `DTR / RTS` 实时引脚控制（硬件流控自动保护 RTS）；TCP 客户端、多客户端服务端（指定对端收发）及严格保留包边界的 UDP 数据报。 |
+| **全模式校验与循环发送** | `Hex`、`文本 UTF-8`、`Base64` 全模式可选 `CRLF / LF / CR` 换行，支持 `Sum8`、`XOR8`、`CRC16-Modbus`、`CRC16-CCITT` 自动追加及跳过帧头 `0–4 B`；支持完结后延时单条循环与 `Alt+↑/↓` 历史回溯。 |
+| **多条分页与文件分包** | 双列 10 槽位 × 20 页多条面板，支持勾选序列循环、`0–9` / `Alt+0–9` 快捷键触发、JSON 导入导出与工程同步；支持最大 `16 MiB` 本地文件按 `64–4096 B` 惰性分包下发与确认字节进度追踪。 |
+| **VOFA+ 兼容实时波形** | 内置 `FireWater`（CSV/KV 文本）、`JustFloat`（IEEE-754 float32 LE）与 `CustomFrame`（自定义帧头/类型/缩放/校验）三引擎，支持 16 通道 × 5000 点历史、缩放平移、十字准星、CSV 导出与底部快捷调参。 |
+| **Modbus 主站与帧解析** | 支持 RTU / TCP 八种常用功能码组帧预览、分段应答匹配、写操作二次确认，精准区分正常应答、异常码、超时、迟到帧与 CRC/MBAP 错帧。 |
+| **工程原子保存与安全边界** | 仅监听本机 `127.0.0.1`，一次性启动码兑换会话，离线零 CDN 外链；工程配置支持 NTFS 原子保存，关闭或刷新页面不误关设备、不静默重发任何字节。 |
 
-循环发送、周期轮询、通道自动重连、脚本化写入、广播、从站模拟、CAN、波形和无损磁盘抓包仍在当前版本范围之外。TCP 服务端只做原始收发/被动 Modbus 观察，UDP 只做原始数据报。
+<div align="center">
+  <img src="docs/assets/preview-terminal.png" width="96%" alt="LinkScope 终端与 RTT 五色日志界面预览">
+</div>
 
-## 从源码构建
+---
 
-需要 Windows x64 C++17 工具链、CMake ≥3.20 和 Ninja。两个固定版本的头文件库及许可证已随源码提供，构建不会下载依赖。
+## 快速开始
+
+### 1. 直接运行便携版
+
+完整解压 `EmbeddedDebugTerminal-0.8.0-win64.zip`（保持 `EmbeddedDebugTerminal.exe`、`web/` 与 `licenses/` 相对目录不变），双击运行 `EmbeddedDebugTerminal.exe` 即可自动在默认浏览器打开调试工作台；右下角系统托盘图标支持随时重新打开页面或安全退出服务。运行时无需安装 Qt、Electron、Node.js 或额外运行库。
+
+### 2. 从源码构建与验证
+
+环境要求：Windows 10/11 x64、C++17 编译器（已验证 MinGW-w64 GCC 13.1.0）、CMake ≥ 3.20、Ninja。第三方头文件库及许可证已随仓库内置于 `third_party/`，构建全程无需联网下载依赖。
 
 ```powershell
+# 1. 配置与编译 Release 目标
 cmake -S . -B build-release -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --parallel 4
+cmake --build build-release --parallel 4 --target all edt_dev_server
+
+# 2. 运行 C++ 全量单元与集成测试（10 套套件）
 ctest --test-dir build-release --output-on-failure --no-tests=error --parallel 3
+
+# 3. 运行前端行为与工作流单测（仅开发验证使用 Node.js）
+node --test tests/test_web.mjs tests/test_file_send.mjs tests/test_waveform.mjs tests/test_send_workflow.mjs
+
+# 4. 安装便携目录并生成发布压缩包
+cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.8.0-win64
+cpack --config build-release/CPackConfig.cmake -G ZIP -B build-release/cpack-out
 ```
 
-已验证工具组合为 MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2。MSVC 分支使用静态 C/C++ 运行库，但本次未独立验证 MSVC 构建。
+---
 
-便携目录和 ZIP 使用同一组安装规则，包含 EXE、离线资源、许可证及文档，排除开发服务器和测试程序：
+## 目录排布
 
-```powershell
-cmake --install build-release --prefix release/EmbeddedDebugTerminal-0.3.0-win64
-cpack --config build-release/CPackConfig.cmake -G ZIP -B release
+```text
+LinkScope/
+├── CMakeLists.txt          # CMake 构建、静态资源清单生成与便携安装包规则
+├── README.md               # 项目概览与快速上手指南
+├── src/native/
+│   ├── app/                # Windows 程序入口、单实例托盘宿主、原生文件对话框与图标资源
+│   ├── core/               # 核心状态机、会话鉴权、事件总线、通道生命周期与异步操作跟踪
+│   ├── hal/                # Win32 串口（含 DTR/RTS 控制）、J-Link RTT 与 Winsock TCP/UDP
+│   ├── protocol/           # Modbus RTU/TCP 编解码与事务匹配状态机
+│   ├── project/            # 工程文档严格校验与 NTFS 原子文件持久化
+│   └── webserver/          # 127.0.0.1 REST API、SSE 实时事件流与白名单离线静态服务
+├── web/                    # 零依赖离线前端工作台（终端、RTT 着色、多条/文件发送、Modbus、VOFA+ 波形）
+├── tests/                  # C++ 核心/协议/生命周期测试套件与前端行为回归测试
+├── tools/                  # 本地开发调试服务、图标生成脚本与浏览器端到端验收脚本
+├── third_party/            # 内置固定版本头文件依赖（cpp-httplib、nlohmann/json）及 MIT 许可证
+└── docs/                   # 完整使用指南、架构设计、API 契约、研发规范与验证记录
 ```
 
-前端行为回归可选用本机 Node.js，仅用于开发：
+---
 
-```powershell
-node --test tests/test_web.mjs
-```
+## 文档导航
 
-完整浏览器验收脚本为 `tools/test_browser.mjs`。使用现有 Playwright Core 和 Chrome/Edge 的路径，不会自动安装依赖；先构建开发服务器，再指定库和浏览器执行：
-
-```powershell
-cmake --build build-release --target edt_dev_server --parallel 4
-node tools/test_browser.mjs --playwright "<playwright-core/index.mjs>" --browser "<chrome.exe>" --server build-release/edt_dev_server.exe --web-root build-release/web --report-dir build-release/browser-verification
-```
-
-## 开发与验收依据
-
-- [开发与架构说明](docs/ARCHITECTURE.md)：首版范围、模块职责、通信及页面要求。
-- [本机 API 契约](docs/API.md)：认证、HTTP/SSE、通道、交易和工程接口。
-- [项目开发流程规范](docs/DEVELOPMENT_PROCESS.md)：需求评审、开发自测、代码 Review、全量回归、发布校验与问题闭环标准。
-- [验证记录](docs/VERIFICATION.md)：构建、测试、对端字节证据与剩余验收条件。
-- [第三方上游核对](docs/DEPENDENCY_VERIFICATION.md)：固定标签的原始字节和 SHA-256。
-
-真实串口验收须用虚拟串口对和独立工具双向核对 `00 FF 41 0D 0A`，再确认关闭后另一进程可独占同一端口。发布到现场前还须复测真实串口适配器、设备拔插、Windows 10/11 普通用户离线环境和通知区域退出行为。
+- [使用指南](docs/GETTING_STARTED.md)：通道配置、串口 DTR/RTS、J-Link RTT、校验循环、多条/文件发送、实时波形与工程读写说明。
+- [架构说明](docs/ARCHITECTURE.md)：前后端分层职责、线程与状态机边界、发送互斥模型与设计约束。
+- [本机 API 契约](docs/API.md)：启动码兑换、HTTP/SSE 接口定义、通道控制、Modbus 交易与错误码规范。
+- [研发流程规范](docs/DEVELOPMENT_PROCESS.md)：需求评审、编码红线、全量回归矩阵与语义化版本发布校验标准。
+- [开发与验证记录](docs/VERIFICATION.md)：各版本自动化测试结果、对比度与端到端实测数据及待现场硬件复测项。
+- [第三方依赖核验](docs/DEPENDENCY_VERIFICATION.md)：内置开源头文件库的上游版本与 SHA-256 校验记录。

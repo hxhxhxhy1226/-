@@ -21,6 +21,7 @@
 //    finish, it returns false and the OVERLAPPED structures and buffers are never freed.
 
 #include <windows.h>
+#include <winioctl.h>
 #include <setupapi.h>
 
 #include <algorithm>
@@ -41,9 +42,79 @@
 
 #include "core/clock.h"
 #include "core/strings.h"
+#include "hal/serial_control_internal.h"
 #include "hal/transport.h"
 
 namespace edt::hal {
+namespace detail {
+
+const SerialControlApi& nativeSerialControlApi() {
+  static const SerialControlApi api{
+      nullptr,
+      [](void*, HANDLE event) { return ResetEvent(event) != FALSE; },
+      [](void*, HANDLE port, DWORD code, OVERLAPPED* ov) {
+        // No async input/output buffers or stack-local result pointers.
+        return DeviceIoControl(port, code, nullptr, 0, nullptr, 0, nullptr, ov) != FALSE;
+      },
+      [](void*, HANDLE event, HANDLE stop, DWORD timeout) {
+        HANDLE events[2] = {event, stop};  // completion wins when both are signalled
+        return WaitForMultipleObjects(2, events, FALSE, timeout);
+      },
+      [](void*, HANDLE port, OVERLAPPED* ov) { return CancelIoEx(port, ov) != FALSE; },
+      [](void*, HANDLE event, DWORD timeout) { return WaitForSingleObject(event, timeout); },
+      [](void*, HANDLE port, OVERLAPPED* ov) {
+        DWORD ignored = 0;  // GetOverlappedResult is synchronous, never retains this pointer
+        return GetOverlappedResult(port, ov, &ignored, FALSE) != FALSE;
+      },
+      [](void*) { return GetLastError(); }};
+  return api;
+}
+
+SerialControlResult runSerialLineControl(SerialControlState& state, HANDLE port,
+                                        HANDLE controlEvent, HANDLE stopEvent,
+                                        const std::atomic<bool>& stopping, DWORD code,
+                                        const SerialControlApi& api) {
+  const auto unfinished = [&](bool timedOut) -> SerialControlResult {
+    state.stuck.store(true);
+    return {stopping.load() ? SerialControlStatus::Stopping : SerialControlStatus::Stuck,
+            ERROR_IO_INCOMPLETE, timedOut};
+  };
+  const auto failed = [&](DWORD error, bool timedOut = false) -> SerialControlResult {
+    return {error == ERROR_OPERATION_ABORTED && stopping.load() ? SerialControlStatus::Stopping
+                                                              : SerialControlStatus::Failed,
+            error, timedOut};
+  };
+  if (state.stuck.load()) return unfinished(false);  // no reset, reissue, collection or retry
+  if (stopping.load()) return {SerialControlStatus::Stopping, ERROR_OPERATION_ABORTED, false};
+  if (!port || port == INVALID_HANDLE_VALUE || !controlEvent || !stopEvent)
+    return failed(ERROR_INVALID_HANDLE);
+  if (!api.resetEvent(api.context, controlEvent)) return failed(api.lastError(api.context));
+  state.overlapped = OVERLAPPED{};
+  state.overlapped.hEvent = controlEvent;
+  if (api.issue(api.context, port, code, &state.overlapped))
+    return {SerialControlStatus::Succeeded, 0, false};
+  const DWORD initialError = api.lastError(api.context);
+  if (initialError != ERROR_IO_PENDING) return failed(initialError);
+
+  const DWORD wait = api.waitControl(api.context, controlEvent, stopEvent, kControlWaitMs);
+  const DWORD waitError = wait == WAIT_FAILED ? api.lastError(api.context) : 0;
+  if (wait != WAIT_OBJECT_0) {
+    // Cancellation is a request, not proof of completion. ERROR_NOT_FOUND may simply
+    // mean that completion won the race; always collect its final result when possible.
+    api.cancel(api.context, port, &state.overlapped);
+    if (api.waitCancellation(api.context, controlEvent, kControlCancelWaitMs) != WAIT_OBJECT_0)
+      return unfinished(wait == WAIT_TIMEOUT);
+  }
+  if (api.collect(api.context, port, &state.overlapped))
+    return {SerialControlStatus::Succeeded, 0, false};
+  const DWORD finalError = api.lastError(api.context);
+  if (finalError == ERROR_IO_INCOMPLETE) return unfinished(wait == WAIT_TIMEOUT);
+  if (finalError == ERROR_OPERATION_ABORTED && wait == WAIT_FAILED && !stopping.load())
+    return failed(waitError);
+  return failed(finalError, wait == WAIT_TIMEOUT);
+}
+
+}  // namespace detail
 namespace {
 
 using project::FlowControl;
@@ -51,7 +122,7 @@ using project::Parity;
 using project::SerialSettings;
 using project::StopBits;
 
-constexpr DWORD kReadBufferBytes = 16 * 1024;
+constexpr DWORD kReadBufferBytes = 4 * 1024;  // aligns with terminal MAX_ROW_BYTES (4 KiB) & cuts continuous-stream latency on USB-UART drivers
 constexpr DWORD kWriteChunkBytes = 4096;
 constexpr DWORD kDriverQueueBytes = 64 * 1024;
 constexpr DWORD kReadTimeoutMs = 45;      // ReadTotalTimeoutConstant (keeps onTick <= 50 ms)
@@ -59,7 +130,7 @@ constexpr DWORD kMinReadIntervalMs = 4;   // ReadIntervalTimeout lower clamp (co
 constexpr DWORD kMaxReadIntervalMs = 20;  // ReadIntervalTimeout upper clamp (covers 1200 bps)
 constexpr int64_t kTickUs = 45'000;
 constexpr int kOpenPollMs = 20;
-constexpr DWORD kCancelWaitMs = 1000;  // how long a cancelled write may take to complete
+constexpr DWORD kCancelWaitMs = 1000;  // how long cancelled write I/O may take to complete
 constexpr int kMaxAborts = 20;        // consecutive reads aborted by the driver
 
 int64_t nowUs() { return edt::clock::monotonicUs(); }
@@ -255,16 +326,17 @@ struct SerialShared {
     stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     readEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    controlEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!eventsOk()) eventError = GetLastError();
   }
   ~SerialShared() {
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    for (HANDLE e : {stopEvent, readEvent, writeEvent})
+    for (HANDLE e : {stopEvent, readEvent, writeEvent, controlEvent})
       if (e) CloseHandle(e);
   }
   SerialShared(const SerialShared&) = delete;
   SerialShared& operator=(const SerialShared&) = delete;
-  bool eventsOk() const { return stopEvent && readEvent && writeEvent; }
+  bool eventsOk() const { return stopEvent && readEvent && writeEvent && controlEvent; }
   HANDLE handle() {
     std::lock_guard<std::mutex> lock(hMutex);
     return h;
@@ -275,7 +347,8 @@ struct SerialShared {
   double bitsPerChar = 10.0;
   std::mutex hMutex;  // guards h, so requestStop() never cancels I/O on a closed handle
   HANDLE h = INVALID_HANDLE_VALUE;
-  HANDLE stopEvent = nullptr, readEvent = nullptr, writeEvent = nullptr;  // manual reset
+  HANDLE stopEvent = nullptr, readEvent = nullptr, writeEvent = nullptr;
+  HANDLE controlEvent = nullptr;  // all events are manual reset; control I/O is worker-only
   DWORD eventError = 0;
   OVERLAPPED readOv{};
   std::vector<uint8_t> readBuf = std::vector<uint8_t>(kReadBufferBytes);
@@ -283,6 +356,7 @@ struct SerialShared {
   OVERLAPPED writeOv{};
   std::vector<uint8_t> writeBuf;
   std::atomic<bool> writeStuck{false};  // a cancelled write never completed: keep writeOv
+  detail::SerialControlState control;   // never reuse/free control.overlapped after stuck
   SinkGate gate;
   Lifecycle life;
   Done readerDone;
@@ -366,6 +440,7 @@ class SerialTransport final : public Transport {
   std::optional<Error> open(const std::atomic<bool>& cancel, Endpoint& endpoint) override;
   void start(Sink* sink) override;
   WriteResult write(uint64_t peerId, const uint8_t* data, size_t len) override;
+  std::optional<Error> setModemLines(std::optional<bool> dtr, std::optional<bool> rts) override;
   void requestStop() override;
   bool shutdown(int timeoutMs) override;
 
@@ -472,7 +547,9 @@ std::optional<Error> SerialTransport::configure(HANDLE h) {
   if (!GetCommState(h, &back))
     return makeError("io_error", "读取串口 " + port + " 参数失败：" + sysText(GetLastError()));
   if (back.BaudRate != dcb.BaudRate || back.ByteSize != dcb.ByteSize || back.Parity != dcb.Parity ||
-      back.StopBits != dcb.StopBits || !flowMatches(back, s.flowControl))
+      back.StopBits != dcb.StopBits || !flowMatches(back, s.flowControl) ||
+      back.fDtrControl != DTR_CONTROL_ENABLE ||
+      back.fRtsControl != (hardware ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE))
     return makeError("unsupported_settings", "串口 " + port + " 未按要求应用参数（要求 " + settingsText(s) +
                                                   "，驱动实际为 " + dcbText(back) + "）");
   const SerialReadTimeouts rt = computeSerialReadTimeouts(s);
@@ -618,6 +695,8 @@ WriteResult SerialTransport::write(uint64_t /*peerId*/, const uint8_t* data, siz
     if (s.ended) return failedWrite(*s.ended);
   }
   if (!opened_ || shutDown_) return failedWrite(makeError("io_error", "串口未打开"));
+  if (s.control.stuck.load())
+    return failedWrite(makeError("control_timeout", "引脚控制 I/O 未能结束，请关闭通道后重新打开"));
   if (len == 0) return WriteResult{};
   std::lock_guard<std::mutex> lock(s.writeMutex);  // never needed by the reader or requestStop()
   if (s.writeStuck.load()) return failedWrite(makeError("io_error", "上一次发送未能取消，串口不可再写"));
@@ -675,6 +754,53 @@ WriteResult SerialTransport::write(uint64_t /*peerId*/, const uint8_t* data, siz
   return r;
 }
 
+std::optional<Error> SerialTransport::setModemLines(std::optional<bool> dtr, std::optional<bool> rts) {
+  SerialShared& s = *sh_;
+  if (s.life.stop.load()) return makeError("stopping", "通道正在关闭，引脚控制已中止");
+  if (!opened_ || shutDown_) return makeError("io_error", "串口未打开");
+  {
+    std::lock_guard<std::mutex> lock(s.endMutex);
+    if (s.ended) return *s.ended;
+  }
+  if (rts.has_value() && s.settings.flowControl == FlowControl::Hardware)
+    return makeError("unsupported_settings", "当前串口启用了 RTS/CTS 硬件流控，无法手动切换 RTS 电平");
+  const auto unfinishedControl = [&] {
+    return s.life.stop.load() ? makeError("stopping", "通道正在关闭，引脚控制结果未知")
+                             : makeError("control_timeout", "引脚控制 I/O 未能结束，结果未知，请关闭通道并核对设备");
+  };
+  if (s.control.stuck.load()) return unfinishedControl();
+  // Only the channel worker calls open/write/control/shutdown, in sequence. It cannot
+  // close this handle until this control returns. requestStop() only cancels I/O, so
+  // copying h under a short lock is safe and never holds hMutex across a driver call.
+  const HANDLE h = s.handle();
+  if (h == INVALID_HANDLE_VALUE) return makeError("io_error", "串口未打开");
+  const auto setLine = [&](DWORD code, const char* line) -> std::optional<Error> {
+    const detail::SerialControlResult r = detail::runSerialLineControl(
+        s.control, h, s.controlEvent, s.stopEvent, s.life.stop, code, detail::nativeSerialControlApi());
+    switch (r.status) {
+      case detail::SerialControlStatus::Succeeded:
+        return std::nullopt;
+      case detail::SerialControlStatus::Stopping:
+        return makeError("stopping",
+                         s.control.stuck.load() ? "通道正在关闭，引脚控制结果未知" : "通道正在关闭，引脚控制已中止");
+      case detail::SerialControlStatus::Stuck:
+        return makeError("control_timeout", "引脚控制 I/O 未能结束，结果未知，请关闭通道并核对设备");
+      case detail::SerialControlStatus::Failed:
+        if (r.error == ERROR_OPERATION_ABORTED && r.timedOut)
+          return makeError("io_error", std::string("设置 ") + line + " 电平超时，结果未知，请核对设备");
+        return isDeviceGone(r.error)
+                   ? lostError(s, r.error)
+                   : makeError("io_error", std::string("设置 ") + line + " 电平失败：" + sysText(r.error));
+    }
+    return makeError("io_error", std::string("设置 ") + line + " 电平失败");
+  };
+  if (dtr.has_value())
+    if (auto e = setLine(*dtr ? detail::kSetDtrIoctl : detail::kClearDtrIoctl, "DTR")) return e;
+  if (rts.has_value())
+    if (auto e = setLine(*rts ? detail::kSetRtsIoctl : detail::kClearRtsIoctl, "RTS")) return e;
+  return std::nullopt;
+}
+
 void SerialTransport::requestStop() {
   SerialShared& s = *sh_;
   s.life.requestStop();
@@ -691,7 +817,7 @@ bool SerialTransport::shutdown(int timeoutMs) {
   const int64_t deadline = nowUs() + static_cast<int64_t>(std::max(timeoutMs, 0)) * 1000;
   bool ok = finishThread(reader_, s.readerDone, deadline);
   ok = s.gate.close(remainingMs(deadline)) && ok;
-  if (s.writeStuck.load()) ok = false;
+  if (s.writeStuck.load() || s.control.stuck.load()) ok = false;
   if (ok) {  // otherwise the handle stays open: the OS may still complete I/O into our buffers
     HANDLE h = INVALID_HANDLE_VALUE;
     {

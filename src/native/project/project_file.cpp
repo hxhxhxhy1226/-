@@ -233,6 +233,10 @@ std::optional<FileError> loadProjectFile(const std::wstring& filePath, Project& 
 }
 
 std::optional<FileError> saveProjectFile(const std::wstring& filePath, const Project& p) {
+  // Validate before serialization: an empty multiSend is omitted for v1 compatibility,
+  // so invalid/nondefault empty models must not silently disappear and overwrite a file.
+  if (auto err = validate(p))
+    return FileError{"invalid_project", "工程内容不合法，未保存：" + err->text(), err->path};
   const Json doc = toJson(p);
   // Only write what loadProjectFile() accepts, so a saved file always loads again.
   Project check;

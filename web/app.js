@@ -4,7 +4,8 @@
 // event stream, views. Any 401 stops the stream and disables everything.
 import { $ } from './util.js';
 import { api, exchange, loadStoredSession, useSession, dropSession, lockApi, setUnauthorizedHandler, errorText } from './api.js';
-import { S, on, setSync, applySnapshot, isLocked } from './state.js';
+import { S, on, emit, setSync, applySnapshot, isLocked, tickThroughput, channelById } from './state.js';
+import { channelName, channelSummary } from './labels.js';
 import { startEvents, stopEvents } from './events.js';
 import { abandonAll } from './ops.js';
 import { initDialogs } from './dialogs.js';
@@ -17,16 +18,29 @@ import { initModbusFrames } from './modbus-frames.js';
 import { initAnalysis } from './analysis.js';
 import { initPresets } from './presets.js';
 import { initSettings } from './settings.js';
+import { initMultiSend } from './multisend.js';
+import { initFileSend } from './file-send.js';
+import { initWaveform } from './waveform.js';
 
 const launchCode = location.hash.length > 1 ? location.hash.slice(1) : '';
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 
-const VIEWS = ['terminal', 'modbus', 'analysis', 'settings'];
+const VIEWS = ['terminal', 'modbus', 'waveform', 'analysis', 'settings'];
+const PAGEBAR_META = {
+  terminal: { title: '实时数据终端', sub: null },
+  modbus: { title: 'Modbus 主站调试', sub: null },
+  waveform: { title: '实时波形示波器', sub: 'VOFA+ FireWater / JustFloat / 自定义帧' },
+  analysis: { title: '通讯数据分析', sub: '全局吞吐与通道统计' },
+  settings: { title: '偏好设置', sub: '外观、工程与发送预设' },
+};
+const ACCENTS = new Set(['blue', 'purple', 'teal', 'orange']);
 const RETRY_MS = [1000, 2000, 5000, 10000];
 const THEME_KEY = 'edt.theme';
+const ACCENT_KEY = 'edt.accent';
 const narrow = matchMedia('(max-width: 760px)');
 const darkMedia = matchMedia('(prefers-color-scheme: dark)');
 let themePref = 'system'; // 'system' | 'light' | 'dark'
+let activeView = 'terminal';
 let expiryTimer = 0;
 
 function readStoredTheme() {
@@ -35,6 +49,15 @@ function readStoredTheme() {
     return v === 'light' || v === 'dark' ? v : 'system';
   } catch {
     return 'system';
+  }
+}
+
+function readStoredAccent() {
+  try {
+    const v = localStorage.getItem(ACCENT_KEY);
+    return ACCENTS.has(v) ? v : 'blue';
+  } catch {
+    return 'blue';
   }
 }
 
@@ -66,6 +89,49 @@ function applyTheme(pref, persist = false) {
   }
   const sel = $('set-theme');
   if (sel && sel.value !== themePref) sel.value = themePref;
+  emit('themeChanged', isDark ? 'dark' : 'light');
+}
+
+function applyAccent(accent, persist = false) {
+  const next = ACCENTS.has(accent) ? accent : 'blue';
+  const root = document.documentElement;
+  if (next === 'blue') root.removeAttribute('data-accent');
+  else root.setAttribute('data-accent', next);
+  if (persist) {
+    try {
+      if (next === 'blue') localStorage.removeItem(ACCENT_KEY);
+      else localStorage.setItem(ACCENT_KEY, next);
+    } catch { /* ignore */ }
+  }
+  const dots = $('accent-dots');
+  if (dots) {
+    for (const b of dots.querySelectorAll('.tdot')) {
+      const sel = b.dataset.accent === next;
+      b.classList.toggle('sel', sel);
+      b.setAttribute('aria-pressed', String(sel));
+    }
+  }
+}
+
+function updatePagebar(view = activeView) {
+  const meta = PAGEBAR_META[view] || PAGEBAR_META.terminal;
+  if (document.body && document.body.dataset) document.body.dataset.view = view;
+  const title = $('pb-title');
+  const sub = $('pb-sub');
+  if (title) title.textContent = meta.title;
+  if (sub) {
+    if (meta.sub !== null) {
+      sub.textContent = meta.sub;
+    } else {
+      const ch = channelById(S.selectedChannelId);
+      sub.textContent = ch ? `${channelName(ch)} · ${channelSummary(ch)}` : '未选择通道';
+    }
+  }
+}
+
+function updateClock() {
+  const elClock = $('foot-clock');
+  if (elClock) elClock.textContent = new Date().toTimeString().slice(0, 8);
 }
 
 function banner(text, tone = 'bad') {
@@ -120,6 +186,7 @@ function armExpiry() {
 
 function onSnapshot(data, instanceChanged) {
   armExpiry();
+  if (S.server && S.server.version && $('side-version')) $('side-version').textContent = `v${S.server.version}`;
   if (instanceChanged) banner('后端已重启：之前未完成的操作结果未知，未自动重发', 'info');
 }
 
@@ -142,10 +209,13 @@ function setDrawer(open, restoreFocus = true) {
 
 function show(view, moveFocus) {
   if (!VIEWS.includes(view)) return;
+  activeView = view;
   for (const v of VIEWS) {
     $(`view-${v}`).hidden = v !== view;
     if (v === view) $(`nav-${v}`).setAttribute('aria-current', 'page'); else $(`nav-${v}`).removeAttribute('aria-current');
   }
+  updatePagebar(view);
+  emit('viewChanged', view);
   if (document.body.classList.contains('drawer-open')) setDrawer(false, false);
   if (moveFocus) $(`view-${view}`).querySelector('h2').focus();
 }
@@ -158,19 +228,36 @@ function renderSync() {
 
 function initShell() {
   applyTheme(readStoredTheme(), false);
+  applyAccent(readStoredAccent(), false);
   darkMedia.addEventListener('change', () => applyTheme(themePref, false));
   const themeBtn = $('btn-theme');
   if (themeBtn) themeBtn.addEventListener('click', () => applyTheme(effectiveDark() ? 'light' : 'dark', true));
   const themeSel = $('set-theme');
   if (themeSel) themeSel.addEventListener('change', (e) => applyTheme(e.target.value, true));
+  const accentDots = $('accent-dots');
+  if (accentDots) {
+    for (const b of accentDots.querySelectorAll('.tdot')) {
+      b.addEventListener('click', () => applyAccent(b.dataset.accent, true));
+    }
+  }
 
   for (const v of VIEWS) $(`nav-${v}`).addEventListener('click', () => show(v, narrow.matches));
   on('view', (v) => show(v, true));
+  on('channelActivate', () => {
+    if (activeView === 'analysis' || activeView === 'settings') show('terminal', false);
+  });
   $('btn-menu').addEventListener('click', () => setDrawer(!document.body.classList.contains('drawer-open')));
   $('btn-drawer-close').addEventListener('click', () => setDrawer(false));
   $('drawer-backdrop').addEventListener('click', () => setDrawer(false));
   $('channel-list').addEventListener('click', (e) => { if (narrow.matches && e.target.closest('.chan')) setDrawer(false); });
   document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
+      e.preventDefault();
+      if (activeView !== 'terminal') show('terminal', false);
+      const search = $('filter-search');
+      if (search) { search.focus(); search.select(); }
+      return;
+    }
     if (!document.body.classList.contains('drawer-open') || document.querySelector('dialog[open]')) return;
     if (e.key === 'Escape') { e.preventDefault(); setDrawer(false); return; }
     if (e.key !== 'Tab') return;
@@ -187,7 +274,15 @@ function initShell() {
   });
   narrow.addEventListener('change', () => { if (!narrow.matches) setDrawer(false, false); });
   on('sync', renderSync);
+  on('selection', () => updatePagebar());
+  on('project', () => updatePagebar());
   renderSync();
+  updatePagebar(activeView);
+  updateClock();
+  setInterval(() => {
+    updateClock();
+    tickThroughput();
+  }, 1000);
 }
 
 async function boot() {
@@ -223,6 +318,7 @@ async function boot() {
     }
   }
   banner('');
+  if (S.server && S.server.version && $('side-version')) $('side-version').textContent = `v${S.server.version}`;
   armExpiry();
   startEvents({ onExpired: expire, onShutdown: shutdown, onSnapshot });
 }
@@ -238,5 +334,8 @@ initModbusFrames();
 initAnalysis();
 initPresets();
 initSettings();
+initMultiSend();
+initFileSend();
+initWaveform();
 initShell();
 boot();

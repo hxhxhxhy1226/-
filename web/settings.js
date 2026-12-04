@@ -5,8 +5,9 @@ import { $, big, fmtDateTime, onFrame } from './util.js';
 import { api, errorText } from './api.js';
 import { S, on, channels, runtime, isTerminal, sendLock } from './state.js';
 import { UNSUPPORTED_CAPS } from './labels.js';
-import { track, commitSettings, putSettings } from './ops.js';
+import { track, commitSettings, putSettings, postProject } from './ops.js';
 import { confirmDialog } from './dialogs.js';
+import { flushMultiSendSync } from './multisend.js';
 
 const PROJECT_OPS = new Set(['projectLoad', 'projectSave']);
 const BEHIND = '（对话框可能在浏览器窗口后面）';
@@ -38,7 +39,15 @@ const render = onFrame(() => {
   $('set-file').textContent = fileText(S.projectFile);
   $('set-dirty-icon').textContent = S.dirty ? '●' : S.projectFile ? '✓' : '○';
   $('set-dirty-text').textContent = S.dirty ? '有未保存的更改' : S.projectFile ? '已保存' : '无未保存的更改';
-  document.title = `${S.dirty ? '● ' : ''}${projectName()} · 嵌入式调试终端`;
+  const sideName = $('side-proj-name');
+  if (sideName) sideName.textContent = projectName();
+  const sideMeta = $('side-proj-meta');
+  if (sideMeta) {
+    const fileLabel = S.projectFile ? (S.projectFile.name || S.projectFile.path) : '尚未保存为工程文件';
+    const syncLabel = S.dirty ? '有未保存的更改' : S.projectFile ? '配置与预设已保存' : '本地暂存中';
+    sideMeta.textContent = `${syncLabel} · ${fileLabel}`;
+  }
+  document.title = `${S.dirty ? '● ' : ''}${projectName()} · LinkScope`;
   const fr = fileReason();
   const lr = fr || loadReason();
   // The reason line describes only the buttons it actually disables.
@@ -90,13 +99,16 @@ async function fileOp(path, body, verb, hint) {
   const note = $('set-file-note');
   note.textContent = `正在提交${verb}…`;
   try {
-    const { status, data } = await api('POST', path, body);
+    const { status, data } = await postProject(path, body);
     if (status === 202) note.textContent = `已排队：${hint}`;
     track(data.operation, (op) => finish(outcome(verb, op)));
   } catch (e) { finish(`✕ 未${verb}：${errorText(e)}`); }
 }
 
 async function load() {
+  if (fileReason() || loadReason()) return;
+  // A draft inside the debounce window is part of the current project too.
+  if (!await flushMultiSendSync(false)) { $('set-file-note').textContent = '✕ 未打开：多条发送草稿尚未同步，请先处理同步提示'; return; }
   if (fileReason() || loadReason()) return;
   if (S.dirty) {
     const ok = await confirmDialog({
@@ -116,6 +128,8 @@ async function save(saveAs) {
   waiting = true;
   render();
   const verb = saveAs ? '另存为' : '保存';
+  const synced = await flushMultiSendSync(false);
+  if (!synced || sendLock()) { finish(`✕ 未${verb}：多条发送配置未同步或服务尚未就绪`); return; }
   let rev = S.projectRevision;
   const want = S.selectedChannelId || null;
   const have = (S.project && S.project.uiState && S.project.uiState.selectedChannelId) || null;
@@ -143,6 +157,7 @@ export function initSettings() {
   });
   for (const t of ['runtime', 'operation', 'sync']) on(t, render);
   on('sync', renderSession);
-  setInterval(renderSession, 30000);
+  const timer = setInterval(renderSession, 30000);
+  if (timer && typeof timer.unref === 'function') timer.unref();
   render(); renderSession(); renderAbout();
 }

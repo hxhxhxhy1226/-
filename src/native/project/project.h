@@ -100,6 +100,7 @@ struct JLinkRttSettings {
   std::string serialNumber;                // USB: empty = select automatically
   std::string host;                        // bridge: existing RTT server
   uint16_t port = 19021;                   // SEGGER RTT Telnet default
+  std::string rttAddress;                  // optional: "0x20000400" or "0x20000000 0x20000"
   uint32_t connectTimeoutMs = 10000;        // both modes
 };
 
@@ -148,6 +149,23 @@ struct UiState {
   std::string selectedChannelId;  // empty = nothing selected
 };
 
+struct MultiSendItem {
+  bool enabled = false;
+  std::string name;  // <= 100 code points, optional button/row label
+  std::string data;  // <= 65536 UTF-8 bytes, raw payload text or hex
+};
+
+struct MultiSendConfig {
+  bool hexMode = true;
+  bool appendNewline = false;
+  bool appendChecksum = false;
+  bool numpadShortcut = false;
+  uint32_t periodMs = 1000;   // 10..3600000
+  uint32_t activePage = 0;    // 0-based page index
+  std::vector<std::vector<MultiSendItem>> pages;  // 0..20 pages; each non-empty page has 1..10 items
+  bool empty() const { return pages.empty(); }
+};
+
 struct Project {
   std::string projectId;
   std::string projectName;
@@ -155,6 +173,7 @@ struct Project {
   std::vector<Preset> presets;
   std::vector<Filter> filters;
   std::vector<Parser> parsers;
+  MultiSendConfig multiSend;
   UiState uiState;
 
   const Channel* findChannel(std::string_view id) const;
@@ -172,7 +191,7 @@ struct ValidationError {
 // `out` is unspecified. Includes all reference checks of validate().
 std::optional<ValidationError> parseProject(const Json& doc, Project& out);
 // Members in this order: schemaVersion, projectId, projectName, channels, presets,
-// filters, parsers, uiState. Optional members that are empty are omitted
+// filters, parsers, optional multiSend, uiState. Optional members that are empty are omitted
 // (channelId of presets/filters, uiState.selectedChannelId, udp remote pair).
 Json toJson(const Project& p);
 
@@ -193,7 +212,8 @@ std::optional<ValidationError> applySettingsUpdate(const Json& body, Project& p)
 
 // Cross-entity checks on a model built in code (after create/replace of a channel):
 // unique IDs per list, valid references, parser/channel compatibility, one parser per
-// channel. Paths use the project document layout ("parsers[0].channelId").
+// channel, and complete multiSend validation (including canonical empty configuration).
+// Paths use the project document layout ("parsers[0].channelId").
 std::optional<ValidationError> validate(const Project& p);
 
 // Remove a channel and every reference to it: presets and filters bound to it become

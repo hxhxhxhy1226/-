@@ -78,11 +78,16 @@ struct Instance {
   uint64_t generation = 0;
   project::ChannelType type = project::ChannelType::Serial;
   // Declared before `transport` so the transport, whose destructor stops its I/O threads,
-  // is destroyed first. Both are destroyed only on the channel worker without the lock.
+  // is destroyed first. Both are destroyed without the engine lock.
   std::unique_ptr<SinkProxy> proxy;
   std::unique_ptr<hal::Transport> transport;
   hal::Endpoint endpoint;
   bool endpointKnown = false;           // public network endpoint of a successful open
+  bool hasModemLines = false;           // serial channels report live DTR/RTS state
+  // nullopt while a line change is in flight or its physical outcome is unknown.
+  std::optional<bool> dtr = true;
+  std::optional<bool> rts = true;
+  bool rtsControllable = true;          // false under hardware RTS/CTS flow control
   std::atomic<bool> cancelOpen{false};  // read by Transport::open() without the lock
   Framer rx, tx;  // serial and tcpClient
   std::unique_ptr<modbus::TransactionTracker> tracker;  // serial (8 data bits), tcpClient
@@ -98,12 +103,13 @@ struct Instance {
 };
 
 struct Job {
-  enum class Type { Open, Close, Send, Modbus, Reap };
+  enum class Type { Open, Close, Send, Modbus, Reap, Lines };
   Type type = Type::Open;
   uint64_t opSeq = 0;              // 0: no operation (shutdown close, reap)
   project::Channel channel;        // Open
   std::vector<uint8_t> data;       // Send
   uint64_t peerId = 0;             // Send (tcpServer)
+  std::optional<bool> dtr, rts;     // Lines: serialized on the channel worker
   modbus::Request request;         // Modbus
   int64_t timeoutUs = 0;           // Modbus
   int64_t maxResponseUs = 0;       // Modbus, 0 = none
@@ -163,6 +169,7 @@ std::optional<std::string> firstUnknown(const Json& o, std::initializer_list<con
 // Canonical non-negative decimal ("0" or no leading zeros, at most 20 digits).
 bool parseDecimal(const std::string& s, uint64_t& out);
 Json endpointJson(const hal::Endpoint& ep);
+Json modemLinesJson(const Instance& inst);
 Json peerJson(const PeerState& p);  // {peerId, remoteAddress, remotePort, connectedAtUs}
 Json reasonJson(const std::optional<hal::Error>& e);  // {"code","message"} or null
 ApiError invalidRequest(const std::string& field, const std::string& message);
@@ -190,6 +197,7 @@ struct Engine::Impl {
   std::condition_variable opCv;  // notified whenever an operation finishes
   ops::OperationStore ops;
   project::Project project;
+  uint64_t projectGeneration = 0;  // increments on successful load, even for the same project ID
   uint64_t revision = 1;
   uint64_t savedRevision = 0;  // 0 = null (never loaded or saved)
   uint64_t baseline = 1;       // revision of the last load or save; dirty = revision != baseline
@@ -241,9 +249,9 @@ struct Engine::Impl {
   std::vector<std::unique_ptr<ChannelRuntime>> takeFinished();
   void setState(ChannelRuntime& rt, ChState s, std::optional<hal::Error> reason);
   void pushJob(ChannelRuntime& rt, Job job, bool front = false);
-  // Cancels queued send and modbus jobs and the transaction waiting for a reply.
+  // Cancels queued send, Modbus and line-control jobs and the waiting transaction.
   void cancelPendingWork(ChannelRuntime& rt, int64_t nowMono);
-  // Fails queued send and modbus jobs and the waiting transaction with `reason`.
+  // Fails those queued jobs and the waiting transaction with `reason`.
   void failPendingWork(ChannelRuntime& rt, const hal::Error& reason);
   void requestClose(ChannelRuntime& rt, uint64_t opSeq);  // state must not be stopped/closing
 
@@ -253,6 +261,7 @@ struct Engine::Impl {
   void runClose(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void runReap(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void runSend(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
+  void runLines(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void runModbus(ChannelRuntime& rt, Job& job, std::unique_lock<std::mutex>& lock);
   void setupFraming(ChannelRuntime& rt, Instance& inst, const project::Channel& ch);
 

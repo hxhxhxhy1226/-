@@ -9,6 +9,7 @@ export const $ = (id) => document.getElementById(id);
 // ---- 64-bit decimal strings (API.md §1): compared and summed as BigInt only ----
 export function big(v) {
   if (typeof v === 'bigint') return v;
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
   return typeof v === 'string' && /^\d+$/.test(v) ? BigInt(v) : 0n;
 }
 export const fmtCount = (v) => big(v).toLocaleString('zh-CN');
@@ -172,4 +173,31 @@ export function onFrame(fn) {
     queued = true;
     requestAnimationFrame(() => { queued = false; fn(); });
   };
+}
+
+let toastTimer = 0;
+export function toast(message) {
+  const box = $('toast');
+  const msg = $('toast-msg');
+  if (!box || !msg || !message) return;
+  msg.textContent = String(message);
+  box.classList.toggle('on', true);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.toggle('on', false), 2200);
+  if (toastTimer && typeof toastTimer.unref === 'function') toastTimer.unref();
+}
+
+export function downloadTextFile(filename, content) {
+  if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  const timer = setTimeout(() => URL.revokeObjectURL(url), 1000);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return true;
 }

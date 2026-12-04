@@ -61,6 +61,15 @@ Json endpointJson(const hal::Endpoint& ep) {
   return j;
 }
 
+Json modemLinesJson(const Instance& inst) {
+  if (!inst.hasModemLines) return Json(nullptr);
+  Json j = Json::object();
+  j["dtr"] = inst.dtr ? Json(*inst.dtr) : Json(nullptr);
+  j["rts"] = inst.rts ? Json(*inst.rts) : Json(nullptr);
+  j["rtsControllable"] = inst.rtsControllable;
+  return j;
+}
+
 Json peerJson(const PeerState& p) {
   Json j = Json::object();
   j["peerId"] = peerIdString(p.peer.peerId);
@@ -107,8 +116,8 @@ ApiResult channelError(ApiError e, const std::string& channelId) {
 
 ApiError validationApiError(const project::ValidationError& e) {
   // Messages of project.cpp that mean the request shape is wrong, not a value.
-  static const char* const kShape[] = {"缺少必填字段", "未知字段", "应为整数", "应为数组",
-                                       "应为对象", "应为字符串", "请求体应为 JSON 对象"};
+  static const char* const kShape[] = {"缺少必填字段", "未知字段", "应为整数", "应为布尔值",
+                                       "应为数组", "应为对象", "应为字符串", "请求体应为 JSON 对象"};
   const std::string text = e.path.empty() ? e.message : e.path + "：" + e.message;
   for (const char* m : kShape)
     if (e.message == m) return invalidRequest(e.path, text);
@@ -240,6 +249,7 @@ Json Engine::Impl::channelJson(const ChannelRuntime& rt) const {
   const bool live = rt.state == ChState::Running || rt.state == ChState::Closing;
   const bool showEndpoint = live && rt.inst && rt.inst->endpointKnown;
   j["endpoint"] = showEndpoint ? endpointJson(rt.inst->endpoint) : Json(nullptr);
+  j["modemLines"] = (rt.state == ChState::Running && rt.inst) ? modemLinesJson(*rt.inst) : Json(nullptr);
   Json peers = Json::array();
   if (live && rt.inst && rt.inst->type == project::ChannelType::TcpServer)
     for (const auto& entry : rt.inst->peers) peers.push_back(peerJson(entry.second));
@@ -267,6 +277,7 @@ Json Engine::Impl::projectUpdated(const char* cause, const std::string& channelI
   Json j = Json::object();
   j["cause"] = cause;
   if (!channelId.empty()) j["channelId"] = channelId;
+  j["projectGeneration"] = std::to_string(projectGeneration);
   j["projectRevision"] = std::to_string(revision);
   j["savedRevision"] = savedRevision ? Json(std::to_string(savedRevision)) : Json(nullptr);
   j["dirty"] = revision != baseline;
@@ -288,9 +299,9 @@ const Json& capabilitiesJson() {
     "modbusRequests": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": null, "udp": null, "jlinkRtt": null},
     "modbusObserve": {"serial": "rtu", "tcpClient": "tcp", "tcpServer": "tcp", "udp": null, "jlinkRtt": null},
     "projectFiles": true,
-    "broadcast": false, "slaveSimulation": false, "loopSend": false, "periodicPoll": false,
+    "broadcast": false, "slaveSimulation": false, "loopSend": true, "periodicPoll": false,
     "autoReconnect": false, "scriptedWrite": false, "can": false, "jlinkRtt": true,
-    "waveform": false, "diskCapture": false})");
+    "waveform": true, "diskCapture": false})");
   return caps;
 }
 
@@ -325,6 +336,7 @@ Json Engine::Impl::snapshotLocked(int64_t sessionExpiresAtUs) const {
   history["firstEventId"] = std::to_string(hub.firstEventId());
   history["lastEventId"] = std::to_string(last);
   j["history"] = std::move(history);
+  j["projectGeneration"] = std::to_string(projectGeneration);
   j["projectRevision"] = std::to_string(revision);
   j["savedRevision"] = savedRevision ? Json(std::to_string(savedRevision)) : Json(nullptr);
   j["dirty"] = revision != baseline;

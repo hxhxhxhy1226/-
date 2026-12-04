@@ -1,6 +1,6 @@
 // modbus.js: Modbus 主站请求 (docs/API.md §8, ARCHITECTURE.md Modbus 规则). 预览只组帧、
 // 不发送；写功能码先由用户确认通道、站号、地址和数值；结果只在操作终态后显示，超时不重试。
-import { $, el, intField, hex2, hex4, fmtElapsed, onFrame } from './util.js';
+import { $, el, intField, hex2, hex4, toHex, fmtElapsed, onFrame } from './util.js';
 import { api, seg, errorText } from './api.js';
 import { S, on, channelById, runtime, sendLock, isLocked } from './state.js';
 import { DISABLED, TYPE_TEXT, FC_NAME, EXCEPTION_NAME, fcHex, channelName, channelSummary } from './labels.js';
@@ -157,6 +157,57 @@ async function run(preview) {
   } finally { posting = false; update(); }
 }
 
+function crc16Modbus(bytes) {
+  let crc = 0xffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let b = 0; b < 8; b++) crc = (crc & 1) ? ((crc >>> 1) ^ 0xa001) : (crc >>> 1);
+  }
+  return [crc & 0xff, (crc >>> 8) & 0xff];
+}
+
+function updateLiveFrameBox(transport) {
+  const hexBox = $('mb-frame-hex');
+  const subBox = $('mb-frame-sub');
+  if (!hexBox || !subBox) return;
+  const mode = transport || 'rtu';
+  try {
+    const b = build(mode);
+    const pdu = [b.functionCode, (b.address >>> 8) & 0xff, b.address & 0xff];
+    if (b.functionCode <= 4) pdu.push((b.quantity >>> 8) & 0xff, b.quantity & 0xff);
+    else if (b.functionCode === 5) pdu.push(b.value ? 0xff : 0x00, 0x00);
+    else if (b.functionCode === 6) pdu.push((b.value >>> 8) & 0xff, b.value & 0xff);
+    else if (b.functionCode === 15) {
+      const n = b.values.length;
+      const byteLen = Math.ceil(n / 8);
+      pdu.push((n >>> 8) & 0xff, n & 0xff, byteLen);
+      for (let i = 0; i < byteLen; i++) {
+        let mask = 0;
+        for (let bit = 0; bit < 8 && i * 8 + bit < n; bit++) if (b.values[i * 8 + bit]) mask |= 1 << bit;
+        pdu.push(mask);
+      }
+    } else if (b.functionCode === 16) {
+      const n = b.values.length;
+      pdu.push((n >>> 8) & 0xff, n & 0xff, n * 2);
+      for (const v of b.values) pdu.push((v >>> 8) & 0xff, v & 0xff);
+    }
+    if (mode === 'tcp') {
+      const len = 1 + pdu.length;
+      const adu = [0, 0, 0, 0, (len >>> 8) & 0xff, len & 0xff, b.unitId, ...pdu];
+      hexBox.textContent = toHex(Uint8Array.from(adu));
+      subBox.textContent = 'Modbus TCP · 事务 ID 00 00 为占位，实发由后端分配';
+    } else {
+      const body = [b.unitId, ...pdu];
+      const adu = [...body, ...crc16Modbus(body)];
+      hexBox.textContent = toHex(Uint8Array.from(adu));
+      subBox.textContent = 'Modbus RTU · CRC16 自动计算，预览不写入通道';
+    }
+  } catch (err) {
+    hexBox.textContent = '—';
+    subBox.textContent = err && err.error ? err.error : '请填写合法参数查看报文帧';
+  }
+}
+
 const update = onFrame(() => {
   const why = reasons();
   const t = transportOf(why.ch);
@@ -168,14 +219,15 @@ const update = onFrame(() => {
   $('mb-send').textContent = WRITE_FC.has(fc()) ? '写入…' : '发送';
   $('mb-send-reason').hidden = !why.send;
   $('mb-send-reason').textContent = why.send ? `⊘ 不可发送：${why.send}` : '';
+  updateLiveFrameBox(t);
   const res = results.get(S.selectedChannelId);
   $('mb-result').replaceChildren(...(res ? [el('p', { class: `res-head ${res.tone}`, text: res.head }), dl(res.lines)] : []));
 });
 
 export function initModbus() {
   $('form-mb').addEventListener('submit', (e) => e.preventDefault()); // Enter never sends; use the buttons
-  $('form-mb').addEventListener('input', invalidatePreview); // a preview must match the form
-  $('form-mb').addEventListener('change', invalidatePreview);
+  $('form-mb').addEventListener('input', () => { invalidatePreview(); update(); }); // a preview must match the form
+  $('form-mb').addEventListener('change', () => { invalidatePreview(); update(); });
   $('mb-fc').addEventListener('change', update);
   $('mb-preview').addEventListener('click', () => run(true));
   $('mb-send').addEventListener('click', () => run(false));

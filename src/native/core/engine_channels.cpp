@@ -21,15 +21,17 @@ project::ValidationError forRequest(project::ValidationError e, size_t index) {
   return e;
 }
 
-// Ends queued send and modbus jobs and the transaction waiting for its reply. A job whose
-// write is running without the lock (inflightSeq) is finished by runSend or runModbus.
+// Ends queued send, Modbus and line-control jobs and the waiting transaction. A job
+// already running without the lock is finished by its own worker routine.
 void endPending(Engine::Impl& d, ChannelRuntime& rt, ops::State state, const ops::OpError& err,
                 int64_t nowMono) {
   for (auto it = rt.jobs.begin(); it != rt.jobs.end();) {
-    if (it->type == Job::Type::Send || it->type == Job::Type::Modbus) {
+    if (it->type == Job::Type::Send || it->type == Job::Type::Modbus || it->type == Job::Type::Lines) {
       if (it->opSeq != 0) {
         if (rt.modbusOpSeq == it->opSeq) rt.modbusOpSeq = 0;
-        d.opFinish(it->opSeq, state, nullptr, err, size_t{0});
+        const std::optional<size_t> count =
+            it->type == Job::Type::Lines ? std::nullopt : std::optional<size_t>(0);
+        d.opFinish(it->opSeq, state, nullptr, err, count);
       }
       it = rt.jobs.erase(it);
     } else {
@@ -105,6 +107,7 @@ void Engine::Impl::setState(ChannelRuntime& rt, ChState s, std::optional<hal::Er
   const bool live = s == ChState::Running || s == ChState::Closing;
   const bool showEndpoint = live && rt.inst && rt.inst->endpointKnown;
   j["endpoint"] = showEndpoint ? endpointJson(rt.inst->endpoint) : Json(nullptr);
+  j["modemLines"] = (s == ChState::Running && rt.inst) ? modemLinesJson(*rt.inst) : Json(nullptr);
   emit("channel.state", std::move(j));
 }
 
@@ -293,6 +296,45 @@ ApiResult Engine::closeChannel(const std::string& channelId) {
   } else {
     d.requestClose(*rt, seq);
   }
+  return d.waitOp(lock, seq);
+}
+
+ApiResult Engine::setModemLines(const std::string& channelId, const Json& body) {
+  Impl& d = *impl_;
+  std::unique_lock<std::mutex> lock(d.mu);
+  if (d.shuttingDown) return toResult(shuttingDownError());
+  if (!body.is_object()) return toResult(invalidRequest("", "请求体应为 JSON 对象"));
+  if (auto k = firstUnknown(body, {"dtr", "rts"}))
+    return toResult(invalidRequest(*k, *k + "：未知字段"));
+  std::optional<bool> dtr;
+  std::optional<bool> rts;
+  if (const auto it = body.find("dtr"); it != body.end()) {
+    if (!it->is_boolean()) return toResult(invalidRequest("dtr", "dtr 应为布尔值"));
+    dtr = it->get<bool>();
+  }
+  if (const auto it = body.find("rts"); it != body.end()) {
+    if (!it->is_boolean()) return toResult(invalidRequest("rts", "rts 应为布尔值"));
+    rts = it->get<bool>();
+  }
+  if (!dtr.has_value() && !rts.has_value())
+    return toResult(invalidRequest("", "至少需要提供 dtr 或 rts 中的一项"));
+  ChannelRuntime* rt = d.runtime(channelId);
+  const project::Channel* ch = d.project.findChannel(channelId);
+  if (!rt || !ch) return toResult(notFound("通道不存在"));
+  if (ch->type() != project::ChannelType::Serial)
+    return toResult(makeError(501, "unsupported", "只有串口通道支持 DTR/RTS 引脚控制", {}, channelId));
+  if (rt->state != ChState::Running || !rt->inst || !rt->inst->transport)
+    return toResult(invalidState(*rt, "通道未运行，不能控制 DTR/RTS 引脚"));
+  if (rts.has_value() && !rt->inst->rtsControllable)
+    return channelError(invalidField("rts", "当前串口启用了 RTS/CTS 硬件流控，无法手动切换 RTS 电平"), channelId);
+  if (!d.ops.canCreate(channelId)) return channelError(quotaError("操作队列已满"), channelId);
+  const uint64_t seq = d.newOp(ops::Kind::SerialLines, channelId).seq;
+  Job job;
+  job.type = Job::Type::Lines;
+  job.opSeq = seq;
+  job.dtr = dtr;
+  job.rts = rts;
+  d.pushJob(*rt, std::move(job));
   return d.waitOp(lock, seq);
 }
 

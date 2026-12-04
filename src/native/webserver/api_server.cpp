@@ -526,6 +526,7 @@ void ApiServer::Impl::addRoutes() {
              }));
   svr.Post("/api/v1/channels/:id/open", withId(&E::openChannel, B::Optional));
   svr.Post("/api/v1/channels/:id/close", withId(&E::closeChannel, B::Optional));
+  svr.Post("/api/v1/channels/:id/lines", withIdBody(&E::setModemLines));
   svr.Post("/api/v1/channels/:id/send", withIdBody(&E::send));
   svr.Post("/api/v1/channels/:id/modbus/requests", withIdBody(&E::modbusRequest));
   svr.Get("/api/v1/operations/:id", withId(&E::getOperation, B::None));

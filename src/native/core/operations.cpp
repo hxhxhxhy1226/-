@@ -10,6 +10,7 @@ const char* toString(Kind k) {
     case Kind::Modbus: return "modbus";
     case Kind::ProjectLoad: return "projectLoad";
     case Kind::ProjectSave: return "projectSave";
+    case Kind::SerialLines: return "serialLines";
   }
   return "open";
 }

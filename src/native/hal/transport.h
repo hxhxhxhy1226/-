@@ -118,6 +118,14 @@ class Transport {
   // Never blocks: refuse new writes, signal stop events, CancelIoEx pending I/O.
   virtual void requestStop() = 0;
 
+  // Sets DTR and/or RTS on the channel worker, serialized with open/write/shutdown.
+  // requestStop() may run concurrently. Non-serial transports return "unsupported".
+  virtual std::optional<Error> setModemLines(std::optional<bool> dtr, std::optional<bool> rts) {
+    (void)dtr;
+    (void)rts;
+    return Error{"unsupported", "当前通道类型不支持 DTR/RTS 引脚控制"};
+  }
+
   // See the threading contract above. Idempotent.
   virtual bool shutdown(int timeoutMs) = 0;
 };

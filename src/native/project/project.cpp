@@ -231,10 +231,15 @@ struct Obj {
     return *it;
   }
 
-  // Absent and null both read as "not set".
+  // Absent and null both read as "not set" for the legacy optional references.
   const Json* opt(const char* name) const {
     auto it = j.find(name);
     return it == j.end() || it->is_null() ? nullptr : &*it;
+  }
+  // New typed settings distinguish omission (default) from an invalid present null.
+  const Json* present(const char* name) const {
+    auto it = j.find(name);
+    return it == j.end() ? nullptr : &*it;
   }
 
   void allow(std::initializer_list<std::string_view> names) const {
@@ -435,15 +440,32 @@ UdpSettings parseUdp(const Obj& o) {
   return s;
 }
 
+bool isHexToken32(std::string_view tok, bool nonZero = false) {
+  if (tok.size() < 3 || tok.size() > 10 || tok[0] != '0' || (tok[1] != 'x' && tok[1] != 'X')) return false;
+  bool anyNonZero = false;
+  for (size_t i = 2; i < tok.size(); ++i) {
+    if (!isHexDigit(tok[i])) return false;
+    if (tok[i] != '0') anyNonZero = true;
+  }
+  return !nonZero || anyNonZero;
+}
+
+bool isValidRttAddressSpec(std::string_view s) {
+  if (s.empty() || s.size() > 32) return false;
+  const size_t sp = s.find(' ');
+  if (sp == std::string_view::npos) return isHexToken32(s, false);
+  return isHexToken32(s.substr(0, sp), false) && isHexToken32(s.substr(sp + 1), true);
+}
+
 JLinkRttSettings parseJLinkRtt(const Obj& o) {
   JLinkRttSettings s;
   s.mode = readString(o.req("mode"), o.at("mode"));
   if (s.mode == "bridge") {
-    o.allow({"mode", "host", "port", "connectTimeoutMs"});
+    o.allow({"mode", "host", "port", "rttAddress", "connectTimeoutMs"});
     s.host = readHost(o.req("host"), o.at("host"));
     s.port = static_cast<uint16_t>(intMember(o, "port", 1, 65535));
   } else if (s.mode == "usb") {
-    o.allow({"mode", "device", "interface", "speedKHz", "serialNumber", "connectTimeoutMs"});
+    o.allow({"mode", "device", "interface", "speedKHz", "serialNumber", "rttAddress", "connectTimeoutMs"});
     s.device = readString(o.req("device"), o.at("device"));
     const auto isDeviceChar = [](char c) { return isAsciiAlnum(c) || c == '_' || c == '.' || c == '+' || c == '-'; };
     if (s.device.empty() || s.device.size() > 128 || !isAsciiAlnum(s.device.front()) ||
@@ -464,6 +486,12 @@ JLinkRttSettings parseJLinkRtt(const Obj& o) {
     }
   } else {
     fail(o.at("mode"), "应为 usb 或 bridge");
+  }
+  if (auto it = o.j.find("rttAddress"); it != o.j.end() && !it->is_null()) {
+    s.rttAddress = readString(*it, o.at("rttAddress"));
+    if (!isValidRttAddressSpec(s.rttAddress)) {
+      fail(o.at("rttAddress"), "应为 0x 开头的十六进制控制块地址（如 0x20000400）或搜索区间（如 0x20000000 0x20000）");
+    }
   }
   s.connectTimeoutMs = static_cast<uint32_t>(intMember(o, "connectTimeoutMs", 1, 60000));
   return s;
@@ -565,6 +593,93 @@ UiState parseUiState(const Json& j, const std::string& path) {
   return u;
 }
 
+bool readBool(const Json& j, const std::string& path) {
+  if (!j.is_boolean()) fail(path, "应为布尔值");
+  return j.get<bool>();
+}
+
+Json multiSendJson(const MultiSendConfig& cfg) {
+  Json ms = Json::object();
+  ms["hexMode"] = cfg.hexMode;
+  ms["appendNewline"] = cfg.appendNewline;
+  ms["appendChecksum"] = cfg.appendChecksum;
+  ms["numpadShortcut"] = cfg.numpadShortcut;
+  ms["periodMs"] = cfg.periodMs;
+  ms["activePage"] = cfg.activePage;
+  Json pages = Json::array();
+  for (const auto& pg : cfg.pages) {
+    Json arr = Json::array();
+    for (const MultiSendItem& item : pg) {
+      Json it = Json::object();
+      it["enabled"] = item.enabled;
+      it["name"] = item.name;
+      it["data"] = item.data;
+      arr.push_back(std::move(it));
+    }
+    pages.push_back(std::move(arr));
+  }
+  ms["pages"] = std::move(pages);
+  return ms;
+}
+
+MultiSendItem parseMultiSendItem(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"enabled", "name", "data"});
+  MultiSendItem item;
+  if (const Json* en = o.present("enabled")) item.enabled = readBool(*en, o.at("enabled"));
+  if (const Json* nm = o.present("name")) {
+    item.name = readString(*nm, o.at("name"));
+    if (str::utf8Length(item.name) > 100) fail(o.at("name"), "不能超过 100 个字符");
+  }
+  if (const Json* dt = o.present("data")) {
+    item.data = readString(*dt, o.at("data"));
+    if (item.data.size() > 65536) fail(o.at("data"), "单条长度不能超过 65536 字节");
+  }
+  return item;
+}
+
+MultiSendConfig parseMultiSend(const Json& j, const std::string& path) {
+  const Obj o = asObject(j, path);
+  o.allow({"hexMode", "appendNewline", "appendChecksum", "numpadShortcut", "periodMs", "activePage", "pages"});
+  MultiSendConfig cfg;
+  if (const Json* v = o.present("hexMode")) cfg.hexMode = readBool(*v, o.at("hexMode"));
+  if (const Json* v = o.present("appendNewline")) cfg.appendNewline = readBool(*v, o.at("appendNewline"));
+  if (const Json* v = o.present("appendChecksum")) cfg.appendChecksum = readBool(*v, o.at("appendChecksum"));
+  if (const Json* v = o.present("numpadShortcut")) cfg.numpadShortcut = readBool(*v, o.at("numpadShortcut"));
+  if (const Json* v = o.present("periodMs")) cfg.periodMs = static_cast<uint32_t>(readInt(*v, o.at("periodMs"), 10, 3600000));
+  if (const Json* v = o.present("activePage")) cfg.activePage = static_cast<uint32_t>(readInt(*v, o.at("activePage"), 0, 19));
+  if (const Json* pgs = o.present("pages")) {
+    const std::string pagesPath = o.at("pages");
+    if (!pgs->is_array()) fail(pagesPath, "应为数组");
+    if (pgs->size() > 20) fail(pagesPath, "页数不能超过 20 页");
+    cfg.pages.reserve(pgs->size());
+    for (size_t pi = 0; pi < pgs->size(); ++pi) {
+      const Json& pg = (*pgs)[pi];
+      const std::string pagePath = element(pagesPath, pi);
+      if (!pg.is_array()) fail(pagePath, "应为数组");
+      if (pg.empty() || pg.size() > 10) fail(pagePath, "每页应包含 1 到 10 个槽位");
+      std::vector<MultiSendItem> slots;
+      slots.reserve(pg.size());
+      for (size_t si = 0; si < pg.size(); ++si) {
+        slots.push_back(parseMultiSendItem(pg[si], element(pagePath, si)));
+      }
+      cfg.pages.push_back(std::move(slots));
+    }
+  }
+  if (cfg.pages.empty()) {
+    // Only a canonical default empty config can be omitted without losing settings.
+    if (cfg.activePage != 0) fail(o.at("activePage"), "空配置页码必须为 0");
+    if (!cfg.hexMode) fail(o.at("hexMode"), "非默认设置必须包含至少一页");
+    if (cfg.appendNewline) fail(o.at("appendNewline"), "非默认设置必须包含至少一页");
+    if (cfg.appendChecksum) fail(o.at("appendChecksum"), "非默认设置必须包含至少一页");
+    if (cfg.numpadShortcut) fail(o.at("numpadShortcut"), "非默认设置必须包含至少一页");
+    if (cfg.periodMs != 1000) fail(o.at("periodMs"), "非默认设置必须包含至少一页");
+  } else if (cfg.activePage >= cfg.pages.size()) {
+    fail(o.at("activePage"), "页码超出已有页数");
+  }
+  return cfg;
+}
+
 template <typename T>
 std::vector<T> parseList(const Json& j, const std::string& path, T (*parseItem)(const Json&, const std::string&)) {
   if (!j.is_array()) fail(path, "应为数组");
@@ -647,7 +762,8 @@ std::optional<ValidationError> parseProject(const Json& doc, Project& out) {
     const bool isOne =
         version.is_number_unsigned() ? version.get<uint64_t>() == 1 : version.get<int64_t>() == 1;
     if (!isOne) fail("schemaVersion", "不支持的工程版本 " + version.dump() + "，本程序只支持版本 1");
-    o.allow({"schemaVersion", "projectId", "projectName", "channels", "presets", "filters", "parsers", "uiState"});
+    o.allow({"schemaVersion", "projectId", "projectName", "channels", "presets", "filters", "parsers", "multiSend",
+             "uiState"});
 
     Project p;
     p.projectId = readId(o, "projectId");
@@ -657,6 +773,7 @@ std::optional<ValidationError> parseProject(const Json& doc, Project& out) {
     p.presets = parseList(o.req("presets"), "presets", parsePreset);
     p.filters = parseList(o.req("filters"), "filters", parseFilter);
     p.parsers = parseList(o.req("parsers"), "parsers", parseParser);
+    if (const Json* ms = o.opt("multiSend")) p.multiSend = parseMultiSend(*ms, "multiSend");
     p.uiState = parseUiState(o.req("uiState"), "uiState");
     crossCheck(p);
     out = std::move(p);
@@ -706,6 +823,7 @@ Json toJson(const ChannelSettings& s) {
       j["speedKHz"] = rtt->speedKHz;
       if (!rtt->serialNumber.empty()) j["serialNumber"] = rtt->serialNumber;
     }
+    if (!rtt->rttAddress.empty()) j["rttAddress"] = rtt->rttAddress;
     j["connectTimeoutMs"] = rtt->connectTimeoutMs;
   }
   return j;
@@ -758,6 +876,7 @@ Json toJson(const Project& p) {
     parsers.push_back(std::move(e));
   }
   j["parsers"] = std::move(parsers);
+  if (!p.multiSend.empty()) j["multiSend"] = multiSendJson(p.multiSend);
   Json ui = Json::object();
   if (!p.uiState.selectedChannelId.empty()) ui["selectedChannelId"] = p.uiState.selectedChannelId;
   j["uiState"] = std::move(ui);
@@ -783,7 +902,7 @@ std::optional<ValidationError> applySettingsUpdate(const Json& body, Project& p)
   try {
     if (!body.is_object()) fail("", "请求体应为 JSON 对象");
     const Obj o{body, ""};
-    o.allow({"projectName", "presets", "filters", "parsers", "uiState", "expectedRevision"});
+    o.allow({"projectName", "presets", "filters", "parsers", "multiSend", "uiState", "expectedRevision"});
     Project next = p;
     bool any = false;
     if (auto it = body.find("projectName"); it != body.end()) {
@@ -802,11 +921,15 @@ std::optional<ValidationError> applySettingsUpdate(const Json& body, Project& p)
       next.parsers = parseList(*it, "parsers", parseParser);
       any = true;
     }
+    if (auto it = body.find("multiSend"); it != body.end()) {
+      next.multiSend = it->is_null() ? MultiSendConfig{} : parseMultiSend(*it, "multiSend");
+      any = true;
+    }
     if (auto it = body.find("uiState"); it != body.end()) {
       next.uiState = parseUiState(*it, "uiState");
       any = true;
     }
-    if (!any) fail("", "至少需要 projectName、presets、filters、parsers、uiState 中的一项");
+    if (!any) fail("", "至少需要 projectName、presets、filters、parsers、multiSend、uiState 中的一项");
     crossCheck(next);
     p = std::move(next);
     return std::nullopt;
@@ -818,6 +941,8 @@ std::optional<ValidationError> applySettingsUpdate(const Json& body, Project& p)
 std::optional<ValidationError> validate(const Project& p) {
   try {
     crossCheck(p);
+    // Check even empty native models before toJson omits the optional field.
+    (void)parseMultiSend(multiSendJson(p.multiSend), "multiSend");
     return std::nullopt;
   } catch (const Failure& f) {
     return f.error;

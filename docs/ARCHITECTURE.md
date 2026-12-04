@@ -1,12 +1,12 @@
 # 开发与架构说明
 
-**首版开发规范，验收状态更新于 2026-12-02。** 当前目录已交付 C++17 原生源码、离线页面、固定版本依赖、CMake 构建和测试。本文继续规定接口、示例和通过条件；实际验证证据及硬件/现场未验收项见 [验证记录](VERIFICATION.md)，不由规范示例代替。
+**v0.8.0 功能与架构说明，保留首版基础契约。** 当前目录提供 C++17 原生源码、离线页面、固定版本依赖、CMake 构建和测试。本文说明实现边界，不承诺未经实测的性能或设备兼容性；实际版本验证证据及真实硬件/干净机未实测项以 [验证记录](VERIFICATION.md) 为准。
 
-## 首版范围
+## v0.8.0 范围
 
 产品运行于 Windows 10/11。用户在系统默认浏览器中操作；本机 C++17 服务独占设备 I/O、Modbus 交易和工程文件。REST 用来发命令，SSE（服务器发送事件）用来观察状态与数据。运行时不依赖 Qt、Electron、WebView、Node.js 或 npm；界面不是设备状态的事实来源。
 
-| 通道 | 原始终端 | Modbus 首版建议 |
+| 通道 | 原始收发 | Modbus 角色 |
 |---|---|---|
 | 串口 | 手动收发字节流 | RTU 主站手动请求、匹配应答；可只观察不发送 |
 | J-Link RTT（0.2.0） | USB 探针或已有 RTT Telnet 服务，通道 0 上行日志和下行输入 | 原始终端 |
@@ -14,7 +14,7 @@
 | TCP 服务端 | 监听和接入分开；手动发送须选择一个已连接对端 | 可按连接解析观察到的报文，不模拟从站、不自动应答 |
 | UDP | 每次收发一个数据报，记录端点 | 仅原始数据，不解释为 Modbus TCP |
 
-当前版本含原始终端、J-Link RTT、数据筛选、手动 Modbus、工程读写和 Windows 通知区域入口。循环发送、周期轮询、设备通道自动重连、脚本化写入、CAN、波形分析和无损磁盘抓包在当前范围之外。
+当前版本含原始终端、J-Link RTT、数据筛选、手动 Modbus、工程读写和 Windows 通知区域入口；v0.7.0 增加全编码帧尾换行/校验、单条循环、多条指令、文件分包、波形和串口 DTR/RTS 控制。自动发送是原始字节调度，不是 Modbus 自动交易。Modbus 周期交易、设备自动重连、脚本化写入、CAN 和长期无损磁盘抓包仍在本次范围之外。使用入口与操作边界见 [使用说明](GETTING_STARTED.md)。
 
 ## 架构与目录
 
@@ -32,12 +32,14 @@ flowchart LR
 
 | 位置 | 职责 |
 |---|---|
-| `src/native/app/`、`src/native/webserver/` | Windows 入口与通知区域、静态资源、认证、REST/SSE。HTTP 线程不持锁等待设备或文件对话框。 |
-| `src/native/core/`、`src/native/hal/` | 通道配置、状态、事件序列；Win32 串口和 Winsock 运行实例持有各自的句柄、缓冲及取消信号。 |
-| `src/native/protocol/`、`src/native/project/` | 与 UI 无关的 Modbus 编解码/匹配；工程校验、加载、原子保存。 |
-| `web/`、`third_party/`、`tests/` | 离线页面、固定版本依赖与许可证、契约和集成测试。 |
+| [原生入口](../src/native/app/)、[Web 服务](../src/native/webserver/) | Windows 入口与通知区域、静态资源、认证、REST/SSE。HTTP 线程不持锁等待设备或文件对话框。 |
+| [引擎](../src/native/core/)、[HAL](../src/native/hal/) | 通道配置、状态、事件序列和 worker；Win32 串口与 Winsock 运行实例持有句柄、缓冲及取消信号。 |
+| [协议](../src/native/protocol/)、[工程](../src/native/project/) | 与 UI 无关的 Modbus 编解码/匹配；工程校验、加载、原子保存。 |
+| [离线页面](../web/)、[依赖](../third_party/)、[测试](../tests/) | 浏览器状态、发送与波形；固定版本依赖、许可证、契约和集成测试。 |
+| [checksum.js](../web/checksum.js)、[sendbar.js](../web/sendbar.js)、[ops.js](../web/ops.js) | 统一字节流水线、页面共享发送 owner/在途门禁、终态等待与工程请求队列。 |
+| [multisend.js](../web/multisend.js)、[file-send.js](../web/file-send.js)、[waveform.js](../web/waveform.js) | 多条草稿与自动序列、惰性 Blob 分片、按来源隔离的有界解析与绘制。 |
 
-默认 CMake 目标不查找或链接 Qt。若补回旧的 `src/{hal,protocol,project,ui}/` Qt 原型，只作对照，不计入新应用交付。
+默认 [CMake 配置](../CMakeLists.txt) 不查找或链接 Qt。旧 Qt 原型若保留，只作历史对照，不计入当前应用交付。
 
 <a id="ui"></a>
 
@@ -45,7 +47,7 @@ flowchart LR
 
 | 场景 | 设计与交互要求 |
 |---|---|
-| 页面层级 | 左栏为终端、Modbus、数据分析、设置；中栏选通道；主区从上到下是连接状态、报文、发送栏。工具栏只突出当前主操作。窄窗折叠导航和通道选择，保留设备名、状态和发送入口；长 Hex 行只在报文区横向滚动。 |
+| 页面层级 | 左栏为终端、Modbus、波形、数据分析、设置；中栏选通道；终端主区从上到下是连接状态、报文、发送栏，发送区分单条/多条/文件。工具栏只突出当前主操作。窄窗折叠导航和通道选择，保留设备名、状态和发送入口；长 Hex 行只在报文区横向滚动。 |
 | 视觉语言 | 参考 Apple 的侧栏、分组表单和工具栏层级，而不仿制 macOS 窗口。用 8 px 间距基准、约 10 px 分组圆角、细分隔线；浅色用灰底白面板，深色用深灰分层，蓝色强调当前操作。默认跟随系统亮/暗和减少动态效果设置；不靠模糊或透明来区分数据。 |
 | 字体与资源 | 控件用 `system-ui, "Segoe UI", "Microsoft YaHei UI", sans-serif`；字节、偏移和时间用等宽字体（Windows 回退 `Consolas, monospace`）。字体和图标在离线状态可用，不依赖苹果专属字体、远程资源或仿制的红黄绿窗口按钮。文件选择和通知区域用 Windows 原生行为。 |
 | 可操作状态 | 通道栏常设统一的“添加通道”入口（覆盖串口、J-Link RTT、TCP 与 UDP），空列表同时提供“刷新串口”。占用、拔出显示原因和下一步。通信能力未实现、会话过期、事件同步中、通道未就绪或缺少对端时禁发并说明原因。`Running` 的 TCP 监听器仍可能“无客户端”。只有收到相应结果，才分别显示“本地已写 N 字节”“匹配到设备响应”。 |
@@ -64,19 +66,20 @@ flowchart LR
 
 ### 路由
 
-以下均为**目标契约**，路径相对于 `/api/v1`。未交付的能力由快照声明为不可用；直接调用返回 `501 unsupported`，不能只改变页面状态。
+以下为接口概览，路径相对于 `/api/v1`；严格字段与当前能力以 [API 说明](API.md) 和快照为准。不支持的能力须按真实状态拒绝，不能只改变页面状态。
 
 | 方法与路径 | 输入与结果 |
 |---|---|
 | `POST /session/exchange` | 用 `{ "code": "..." }` 换 Bearer 和到期时间。 |
-| `GET /snapshot`、`GET /serial-ports` | 前者返回同一时刻的 `instanceId`、`eventId`、`projectRevision`、工程配置、通道状态/对端及能力；后者用 SetupAPI 枚举 COM 名称和显示名，未发现设备返回空列表。 |
+| `GET /snapshot`、`GET /serial-ports` | 前者返回同一时刻的 `instanceId`、`eventId`、`projectRevision`、运行态 `projectGeneration`、工程配置、通道状态/对端及能力；后者用 SetupAPI 枚举 COM 名称和显示名，未发现设备返回空列表。 |
 | `POST /channels`、`PUT /channels/{id}`、`DELETE /channels/{id}` | 新建返回 `201` 和稳定的通道 ID，初态 `Stopped`。替换/删除仅允许停止态。配置变更须带 `expectedRevision`（DELETE 用查询参数）。 |
 | `POST /channels/{id}/open`、`POST /channels/{id}/close` | 变更真实资源状态；通过操作结果和通道事件观察结束原因。 |
+| `POST /channels/{id}/lines` | 运行态串口引脚控制，至少一项 `dtr` / `rts` 布尔值；操作 kind 为 `serialLines`，通过终态及 `channel.lines` 确认，单个电平可为 `null`。 |
 | `POST /channels/{id}/send` | 原始发送：`encoding` 为 `hex` 或 `base64`，`data` 是待解码内容；TCP 服务端须给 `peerId`。在最终结果中报告本地实际写入数，不创建 Modbus 交易。 |
 | `POST /channels/{id}/modbus/requests` | 手动交易：传 `unitId`、`functionCode`、`address` 和相应数量/值，由后端校验、组帧、发送、匹配。一次操作只走此入口，不再调用原始发送。 |
 | `GET /operations/{id}` | 返回 `queued/running/succeeded/failed/cancelled`、结果或错误，数据写操作附 `bytesWritten`（无法确定时为 `null`）。可据 `operationId` 查询事件断流时的结果。 |
 | `POST /events-ticket`、`GET /events?ticket=...` | 前者验证 Bearer 和续接游标，后者只消费一次 ticket 并输出 SSE。 |
-| `PUT /projects/settings` | 按 `expectedRevision` 更新工程名、预设、筛选、解析绑定或界面设置，不借此替换通道或打开设备。 |
+| `PUT /projects/settings` | 按 `expectedRevision` 更新工程名、预设、筛选、解析绑定、界面设置或 `multiSend`，不借此替换通道或打开设备。 |
 | `POST /projects/load`、`POST /projects/save` | 带 `expectedRevision`，使用 Win32 原生文件选择，不接收页面传入的文件路径。取消与失败分开报告。 |
 
 配置提交时核对 `expectedRevision`；成功只递增一次 `projectRevision`，收发、打开、关闭和单纯保存文件均不递增。耗时操作只有实际入队才返回 `202` 和 `operationId`，**不是执行成功**；已同步完成则返回实际结果。每个操作只进一次终态，终态结果建议在本实例保留 10 分钟，队列满须拒绝新任务而非丢弃未结束任务。实例重启或结果过期显示“结果未知”，不自动重发。
@@ -109,7 +112,7 @@ HTTP JSON 请求体上限为 **1 MiB（编码后，含 JSON 字段）**，原始
 
 ## 通道、I/O 与生命周期
 
-### 首版配置
+### 通道配置
 
 | 类型 | 配置与就绪条件 |
 |---|---|
@@ -125,9 +128,63 @@ RTT 使用 SEGGER RTT Telnet 的通道 0。USB 模式从 SEGGER 的系统安装�
 
 ### 字节、并发与退出
 
-- Hex 输入允许字节间空白，每字节须两位十六进制；奇数位、非 Hex 或非法 Base64 报错且写入 0 字节。文本发送按 UTF-8 编码，默认不附加换行；预览显示最终字节。TX 计数只计本地 I/O 已确认的字节，部分写入报告实际数，结果不明不自动补发。
+- Hex 输入允许字节间空白，每字节须两位十六进制；奇数位、非 Hex 或非法 Base64 报错且不写字节。文本按 UTF-8 编码；三种输入编码均可选帧尾换行，非空有效 payload 先追加校验再追加换行，空 payload 不附加任何帧尾。TX 计数只计本地 I/O 已确认的字节，部分写入报告实际数，结果不明不自动补发。
 - 串口使用 Win32 OVERLAPPED I/O。每个运行实例独占句柄；处理 `WriteFile` 同步完成、`ERROR_IO_PENDING`、部分写入及超时。同一通道/连接串行提交逻辑发送，不让两条命令的字节交错。关闭先阻止新 I/O、发停止信号并 `CancelIoEx`，等待未决 I/O 完结、线程退出，最后释放缓冲、句柄与事件；等待超时报错，不提前释放仍被系统使用的内存。不持全局锁等待线程，也不在读线程中等待自身退出。
 - 串口 `ReadFile` 和 TCP `recv` 的一次返回都不等于一帧。TCP 按连接、方向维护解析缓冲，关闭后不复用；服务端不隐式群发。UDP 保留每个数据报边界（包括零字节报文）和来源 IP/端口；报文过大或接收截断须标记，不能分割后声称原报文已发送/收全。所有传输都不以本地写成功推断设备收到或执行。
+
+### 串口引脚控制与关闭竞争
+
+[engine_lines.cpp](../src/native/core/engine_lines.cpp) 将 `Lines` 与打开、写入、关闭放在同一通道 worker 串行执行；控制期间释放引擎全局锁，句柄不能在该 worker 控制返回前被销毁。[serial.cpp](../src/native/hal/serial.cpp) 通过 [serial_control_internal.h](../src/native/hal/serial_control_internal.h) 的 `SerialControlState` 与有界等待 `DeviceIoControl` + `OVERLAPPED`（1 s 等待 + `CancelIoEx` + 1 s 取消等待）调用 `IOCTL_SERIAL_SET_DTR` / `IOCTL_SERIAL_CLR_DTR` 和对应 RTS IOCTL，**不是最终使用同步 EscapeCommFunction**。生产路径固定绑定 `nativeSerialControlApi()`，不提供任何 HTTP 或工程开关注入假实现；窄函数指针接口仅用于原生单元测试覆盖异步/取消/卡死分支。关闭可请求 `CancelIoEx`；取消请求不等于驱动已结束，未决控制的 event/OVERLAPPED/句柄共享存储不得提前复用或释放，`write()` 与 `shutdown()` 共用同一 `control.stuck` 状态。
+
+- 请求只允许 `dtr`、`rts`，至少一项且必须是布尔值；仅运行态串口支持。RTS/CTS 流控在受理与 worker 执行处都门禁；含 RTS 的组合请求须在触碰 DTR 前整笔拒绝。
+- `modemLines` 在非串口或非运行态为 `null`；运行态含 `dtr: bool|null`、`rts: bool|null`、`rtsControllable`。电平来自已应用的驱动控制，不是电气回读；硬件流控的 RTS 由驱动管理。开始控制某个引脚前先将其置为 `null` 并发事件，成功后只确认该引脚，失败/不确定时不沿用旧电平伪造已确认状态。
+- 组合请求先 DTR 再 RTS，二者间重新检查当前运行实例与关闭/丢失状态。第一个成功不因第二个失败而回滚，也不推断另一引脚。若所有请求的控制都已完成，可保持操作成功，但关闭/替换已发生时结果 `modemLines` 为 `null`，不回写过时的运行态。
+- `device_lost` 或未结束的控制超时可使通道进入错误态；关闭/取消只阻止未开始的控制。操作终态与 `channel.lines` / `channel.state` 如实反映确认、部分状态或未知结果，绝不自动重复引脚写操作。真实适配器、电气效果与热拔插仍按 [验证记录](VERIFICATION.md) 补测。
+
+## 前端发送与波形增强（v0.7.0）
+
+### 字节流水线与发送 owner
+
+[checksum.js](../web/checksum.js) 将 Hex / Base64 解码或 UTF-8 编码后的非空 payload 作为基础字节：跳过指定帧头后计算校验 → 追加校验 → 追加 CRLF / LF / CR。Sum8 / XOR8 追加 1B；CRC16-Modbus（初值 `FFFF`、多项式 `A001`）低字节先，CRC16-CCITT-FALSE（初值 `FFFF`、多项式 `1021`）高字节先。单条 UI 的跳头为 0–4B；参与数据必须比跳头长，计算不包括本次追加校验与换行。解码出空数据时不附加任何帧尾，公共原始 UDP 仍允许显式 0B 数据报，多条/文件/调参空内容则拒绝。
+
+[sendbar.js](../web/sendbar.js) 的 `evaluateTargetBytes` / `sendRawBytes` 是同一页面所有原始发送入口的公共门禁：会话/事件就绪、通道能力与运行态、TCP peer、UDP 远端、Modbus 互斥、单次/UDP/编码后请求体上限均复用，不因发送面板不同而绕过。
+
+- `createSendTask` 建立唯一自动 owner，捕获通道/peer 与工程代际；各自动序列另固化字节/设置快照，自动请求传 `task`。owner 从任务开始到停止覆盖写入和指令/包间延时，手动/快捷调参不能趁延时插入，也不能另启第二个自动任务；须显式先停止。
+- 在途门禁按每笔提交分配独立 token/lease（绑定提交时的 `projectEpoch`、`instanceId` 与本地 `snapshotSerial`）。停止 owner 只取消未来提交，已接受写入仍等终态；工程/实例切换时只释放旧上下文占用，迟到回执不再注册 waiter、不会释放新请求的 token 或写入新工程结果；同代际 POST 期间若发生快照重同步（`snapshotSerial` 递增），注册 waiter 后自动触发只读 `reconcile(false)` 查询结果（绝不重发 POST）。自动序列始终等待上一笔终态后再延时，不按固定墙钟并发排队。
+- 单条循环/多条间隔为 10–3600000 ms；文件包间隔为 0–5000 ms。通道/peer/工程改变、会话或事件同步异常、不可写和 Modbus 忙会使未来提交失效。目标、内容与配置不会被迁移到后来选择的通道。
+- 成功需要完整且已知的本地确认写数；部分写入、失败或未知结果停止后续序列，不重发 POST。事件恢复可只读查询/重查操作结果，不是写重试。本地 I/O 结果不证明设备收到或执行。
+
+### 多条草稿与工程代际
+
+[multisend.js](../web/multisend.js) 每页显示双列 0–9 槽位，最多 20 页。自动批量/循环预先校验所选范围的全部非空勾选项，然后固化按页/槽位排序的有限队列；运行时条目、选项、分页、周期、导入只读，单发/数字快捷键不能绕过 owner。帧尾开关读取顶部当前选择；初次启用可选 CRLF/Sum8，但后续选择“无”不被隐藏 fallback 覆盖。普通数字仅在终端非输入/非可编辑焦点使用；Alt+数字在终端/波形使用，避开 Shift/Ctrl/Meta、重复/输入法合成/已处理按键、打开的抽屉/对话框和不可发送状态。
+
+导入 wrapper 为 `schema: "edt.multiSend.v1"` + `multiSend`，或直接配置对象；严格拒绝未知字段、非法类型、无效 Unicode、页/槽位/活动页越界。UTF-8 文件采用 fatal 解码，文件读取上限 2 MiB；备注最多 100 个 Unicode 字符、数据最多 65536 UTF-8 字节。每次完整 `multiSend` 设置请求仍按 **JSON 序列化后的 UTF-8 字节数**限制为 1 MiB，包含字段、最大修订号预算和控制字符转义；单条上限不等于所有 200 条可同时用满。已有大工程可规范化显示/导出，不意味着后续设置 PUT 必定可容纳。
+
+400 ms 防抖只更新工程内存，未同步草稿只在当前页面，刷新不持久化；须先同步/保存或导出副本。保存/加载入口先检查并同步草稿；只有原生保存操作才落盘。[ops.js](../web/ops.js) 串行排队同页设置和工程请求，冻结草稿，在实际提交时取最新已确认修订；HTTP 确认合并已验证 patch，迟到 SSE/快照不能倒退已确认配置。修订冲突或外部条目更新置独立 `syncBlocked` 状态并触发只读重同步，排队中或迟到 ACK 的旧 multi PUT 均不得覆盖较新外部配置或清除冲突草稿，随后无关的工程名修改事件亦保留本地草稿；仅在用户显式确认替换（即使旧 `syncedSeq` 已推进也会实际发出 PUT）或选择“使用工程条目”后才解除阻塞。
+
+[state.js](../web/state.js) 的本地 `projectEpoch` 结合 `instanceId` 隔离排队更改、导入读取、自动任务、波形历史及迟到回执。原生 [engine_project.cpp](../src/native/core/engine_project.cpp) 在每次成功加载时递增运行态 `projectGeneration`，并经快照/工程事件传给页面；即使加载同一 `projectId` 或加载事件落在缺口中，也可识别工程替换。二者是**运行态代际标识，不写入工程文件，也不改变文件 `schemaVersion`**；普通设置修订不等于新工程代际。
+
+### 文件惰性分包
+
+[file-send.js](../web/file-send.js) 选择时只持有不可变 File/Blob 与 metadata；每包按 `Blob.slice(offset, end).arrayBuffer()` 懒读取，上一包终态后才读取下一包，不整文件读入也不预建 chunk 数组。文件非空且最大 16 MiB，七档包长为 64 / 128 / 256 / 512 / 1024 / 2048 / 4096 B，UDP 再受单报上限限制；只发原始文件字节，不追加帧尾或实现文件协议。
+
+任务使用文件、目标、包长和延时快照，以及选择/context/project/backend 代际；先推进代际并脱离旧 run 再停止旧 task，防止 `sendBusy` 同步重入或旧 finally 清理新任务。停止只阻止未来包，已接受结果仍等待；已知部分写数累计到确认下限，`bytesWritten` 为 null/undefined 或不合法时标记未知贡献并停后续，即使终态写“成功”也不猜完整包长。选择、进度与读取缓冲不写工程；重新开始不是断点续传。
+
+### 有界波形与时间语义
+
+[waveform.js](../web/waveform.js) 只处理所选监听通道的 RX 数据，按 `(channelId, peerId)` 或 `(channelId, UDP 地址/端口)` 分离残帧，普通串口/客户端流使用通道键。最多 128 个 parser 来源（LRU），另有同样有界的待重同步标记；淘汰、截断或事件缺口可丢弃未完帧，不宣称补回未知字节。多来源的有效输出按到达顺序进入当前监听历史，不是物理同步采样。
+
+| 解析器 | 验证与有界状态 |
+|---|---|
+| FireWater | 支持 CSV、前缀和 key/value 文本；严格完整有限数值、每行最多 16 项。残行原始缓冲 8 KiB，完整 LF 行到达才解码；超长行一直丢到 LF，不把截断后缀当新行。 |
+| JustFloat | 1–16 个有限 float32 LE + `00 00 80 7F`；数据长度须为 4B 倍数。最多 68B 合法帧缓冲及滚动尾标记，过长/错长/NaN/Inf 整帧丢弃，不从过长帧截尾伪造采样。 |
+| CustomFrame | 帧头 1–32B、整帧 1–256B、1–8 字段、校验跳过 0–32B；类型/偏移/有限缩放（含 0）及校验范围严格检查，非法配置不沿用旧规则。KMP 搜头与固定帧/回放缓冲，坏帧有界重搜；校验或数值失败不输出点。 |
+
+通道停止/peer 断开清相关 parser；gap、同步变化和快照恢复释放残片并等待协议边界；监听、协议/自定义配置、加载工程或后端替换清相应历史。暂停/继续边界调用 `discardPartial()` 丢残帧；暂停期间仍消费字节维持分帧同步，仅丢弃采样输出，不停止后端接收。清空同时清环和 parser。
+
+历史用固定容量 Float64Array 环（最多 5000 点 × 16 数值通道），逐点写入不会随历史长度扩容；解析输出、图例/绘图仍有临时分配，不能声称零 GC。CSV 仅导出保留窗口，缺值为空；`sample_index` 是自清空以来的点序号，`timestamp_ms` 是完成帧的 RX 事件 UTC Unix 微秒换算到毫秒，无有效事件时间才回退本机时间。同一 RX 事件完成多个帧时共用该时间；横轴按点序号，不是设备逐样本时钟或均匀采样率。
+
+Canvas 只在页面可见且 dirty 时用 requestAnimationFrame 合帧，隐藏时仍可解析/入环；Canvas 尺寸和像素面积也有上限。Y 轴有限范围与绘图数值校验避免把 NaN/Infinity 当坐标，但不承诺所有负载下 60 FPS 或“零问题”。底部调参/多条快捷按钮始终通过公共 sender 发往**当前选中通道与选中 peer**，固定监听目标不会改变发送目标；目标提示必须可见，auto owner 占用时先停再发。
 
 ## 协议和工程文件
 
@@ -181,6 +238,7 @@ RTT 使用 SEGGER RTT Telnet 的通道 0。USB 模式从 SEGGER 的系统安装�
 ```
 
 - 通道保存 `id/displayName/type/settings`，不保存 `Running`、句柄、凭据、事件游标、原始报文或交易结果。`presets` 为手动发送预设（`id/name/encoding/data`），`filters` 为方向筛选（`id/name/direction`，方向为 `rx/tx/both`）；两者可选 `channelId`。`parsers` 按 `id/channelId/protocol` 绑定 `modbusRtu` 或 `modbusTcp`，须与通道类型相容。`uiState` 可记录 `selectedChannelId`，空对象亦合法。
+- v0.7.0 的 `multiSend` 是可选顶层配置，含 Hex/附加帧尾/快捷键开关、周期、活动页与页/槽位；槽位含 `enabled/name/data`。默认空配置省略该键，旧 v1 工程仍可加载，文件 `schemaVersion` 保持 1。文件发送 Blob/进度、波形采样及运行态 `projectGeneration` / `projectEpoch` 不入盘；多条 JSON 导出的 `edt.multiSend.v1` 是独立条目格式，不是工程文件版本。
 - `projectId` 和实体 ID 为非空字符串，各集合内 ID 唯一，所有通道引用须有效。删除通道前解除预设/筛选/解析引用，删除时清空对应选中项。除兼容旧 v1 缺 `projectName` 时补空字符串外，不静默修复错误；拒绝未知版本、非法组合、重复 ID 和失效引用，报出字段路径（如 `channels[0].settings.stopBits`）。
 - **加载：** 先读入临时模型并全量校验，提交时再核对版本和通道状态。有非 `Stopped` 通道或未决设备操作时拒绝覆盖；成功一次性替换配置、递增修订号，通道一律从停止态开始。取消、失败、版本冲突均保留原工程，不打开设备。
 - **保存：** 对一致的配置修订生成同目录临时文件，`FlushFileBuffers` 并关闭后，首次保存用同卷原子改名，覆盖用 Windows 原子替换，不先删除旧文件。目标文件系统不支持原子操作则拒绝，不退化为直接覆盖。取消或写入失败须保留旧文件并清理临时文件；保存期间如配置又有变更，仍提示有未保存修改。浏览器下载副本不能作为原生保存通过的证据。
@@ -189,7 +247,7 @@ RTT 使用 SEGGER RTT Telnet 的通道 0。USB 模式从 SEGGER 的系统安装�
 
 ## 构建与分阶段验收
 
-当前构建基线：固定随库提供 cpp-httplib 0.24.0、nlohmann/json 3.12.0 和各自 MIT 许可证；默认构建不联网、不查 Qt。2026-12-02 已在 Windows 11 x64 使用 MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2 从新目录构建并运行完整测试。以下命令要求相应工具已在 `PATH`：
+基础构建历史记录：固定随库提供 cpp-httplib 0.24.0、nlohmann/json 3.12.0 和各自 MIT 许可证；默认构建不联网、不查 Qt。2026-12-02 的基础版本曾在 Windows 11 x64 使用 MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2 从新目录构建并运行测试；这不是 v0.7.0 新功能全部验收的结论，最新证据以 [验证记录](VERIFICATION.md) 为准。以下命令要求相应工具已在 `PATH`：
 
 ```powershell
 cmake -S . -B build-native -G Ninja -DCMAKE_CXX_COMPILER=g++
@@ -199,7 +257,7 @@ ctest --test-dir build-native --output-on-failure --no-tests=error
 
 目标可执行文件为 `build-native/EmbeddedDebugTerminal.exe`（Ninja 单配置）；页面应从安装位置定位，不依赖启动时的工作目录。`node --check web/app.js` 仅是可选的开发期语法检查，不能替代浏览器验收，Node.js 不随产品要求安装。
 
-**阶段证据以 [验证记录](VERIFICATION.md) 为准。** 每次验收记录版本、Windows/浏览器及设备或虚拟对端、输入、预期、实际、证据和结论。无法实测的项目写“未验收”，不以 UI 截图代替对端字节，也不以文档样例代替测试结果。当前已经验证构建、HTTP/SSE、回环网络、Modbus 测试对端及页面；虚拟串口和真实设备仍须独立验收。
+**阶段证据以 [验证记录](VERIFICATION.md) 为准。** 每次验收记录版本、Windows/浏览器及设备或虚拟对端、输入、预期、实际、证据和结论。无法实测的项目写“未验收”，不以 UI 截图代替对端字节，也不以文档样例代替测试结果。基础版本的构建、HTTP/SSE、回环网络与受控 Modbus 对端记录不替代 v0.7.0 回归；真实串口引脚电气效果/热拔插、J-Link 目标板及无开发环境干净机普通用户运行仍须独立实测。
 
 | 阶段 | 验收动作 | 通过证据 |
 |---|---|---|

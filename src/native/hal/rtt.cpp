@@ -1,15 +1,29 @@
 // SEGGER RTT Terminal channel 0. An existing session exposes a byte stream (normally
 // localhost:19021). For standalone USB the installed Commander owns the probe and an
 // ephemeral RTT socket. Its command input/output never shares the target data path.
+//
+// Reliability hardening for real hardware:
+//  * Discovers JLink.exe across HKLM/HKCU (64-bit & WOW6432) and official Program Files
+//    SEGGER\JLink* folders (newest version first), never untrusted PATH/CWD.
+//  * Issues `exec SetRestartOnClose = 0`, optional `SetRTTAddr` / `SetRTTSearchRanges`,
+//    and `g` (Go: start CPU if halted, no-op if already running) so firmware executes RTT.
+//  * Classifies Commander startup diagnostics (missing USB probe, unknown chip name,
+//    VTref=0V target unpowered, SWD/JTAG handshake failure) into actionable messages.
+//  * Filters SEGGER's PC-side RTT Telnet greeting banner cleanly without touching raw
+//    MCU bytes, and translates SEGGER's "ERROR: Connection refused - There already is an
+//    active connection." into a clear `rtt_busy` channel error.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -53,18 +67,62 @@ int msLeft(int64_t deadlineUs) {
   return static_cast<int>(std::max<int64_t>(0, (deadlineUs - clock::monotonicUs() + 999) / 1000));
 }
 
-// Only the vendor's machine-wide installation. Project files, PATH and the working
-// directory cannot select an executable. Support both registry views on x64 Windows.
+bool containsIgnoreCase(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+  return it != haystack.end();
+}
+
+bool fileExists(const std::filesystem::path& p) {
+  if (p.empty() || !p.is_absolute()) return false;
+  const DWORD attr = GetFileAttributesW(p.c_str());
+  return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring envDir(const wchar_t* name) {
+  wchar_t buf[32768]{};
+  const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+  if (n == 0 || n >= std::size(buf)) return {};
+  return std::wstring(buf, n);
+}
+
+// Trusted SEGGER installation lookup:
+//  1) HKLM\SOFTWARE\SEGGER\J-Link (64-bit & 32-bit views)
+//  2) HKCU\SOFTWARE\SEGGER\J-Link (per-user installer fallback)
+//  3) Official %ProgramW6432%\SEGGER\JLink* and %ProgramFiles(x86)%\SEGGER\JLink* (newest first)
+// Project files, PATH and the working directory are strictly ignored.
 std::wstring registeredCommander() {
-  for (const DWORD view : {RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY}) {
-    wchar_t dir[32768]{};
-    DWORD bytes = sizeof dir;
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SEGGER\\J-Link", L"InstallPath", RRF_RT_REG_SZ | view,
-                     nullptr, dir, &bytes) != ERROR_SUCCESS) continue;
-    const std::filesystem::path path = std::filesystem::path(dir) / L"JLink.exe";
-    if (!path.is_absolute()) continue;
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return path.native();
+  for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+    for (const DWORD view : {RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY}) {
+      wchar_t dir[32768]{};
+      DWORD bytes = sizeof dir;
+      if (RegGetValueW(root, L"SOFTWARE\\SEGGER\\J-Link", L"InstallPath", RRF_RT_REG_SZ | view,
+                       nullptr, dir, &bytes) != ERROR_SUCCESS)
+        continue;
+      const std::filesystem::path exe = std::filesystem::path(dir) / L"JLink.exe";
+      if (fileExists(exe)) return exe.native();
+    }
+  }
+  for (const wchar_t* envName : {L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)"}) {
+    const std::wstring base = envDir(envName);
+    if (base.empty()) continue;
+    const std::filesystem::path seggerDir = std::filesystem::path(base) / L"SEGGER";
+    std::error_code ec;
+    if (!seggerDir.is_absolute() || !std::filesystem::is_directory(seggerDir, ec)) continue;
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : std::filesystem::directory_iterator(seggerDir, ec)) {
+      if (ec || !entry.is_directory(ec)) continue;
+      const std::wstring folder = entry.path().filename().wstring();
+      if (folder.rfind(L"JLink", 0) == 0 || folder.rfind(L"J-Link", 0) == 0) {
+        candidates.push_back(entry.path());
+      }
+    }
+    std::sort(candidates.begin(), candidates.end(), std::greater<std::filesystem::path>());
+    for (const auto& dir : candidates) {
+      const std::filesystem::path exe = dir / L"JLink.exe";
+      if (fileExists(exe)) return exe.native();
+    }
   }
   return {};
 }
@@ -147,6 +205,47 @@ std::wstring arguments(const std::wstring& exe, const project::JLinkRttSettings&
   return args + L" -RTTTelnetPort " + std::to_wstring(port) + L" -AutoConnect 1";
 }
 
+// Build validated stdin commands for J-Link Commander:
+//  1) Disable restart on close so disconnecting does not reset the target
+//  2) Apply optional RTT control block address or search range
+//  3) Issue `g` (Go: start CPU if halted; safe no-op if CPU is already running)
+//  4) Issue `?` to force stdout flush of "Available commands are:"
+std::string buildCommanderStdin(const project::JLinkRttSettings& s) {
+  std::string cmds = "exec SetRestartOnClose = 0\r\n";
+  if (!s.rttAddress.empty()) {
+    if (s.rttAddress.find(' ') == std::string::npos) {
+      cmds += "exec SetRTTAddr = " + s.rttAddress + "\r\n";
+    } else {
+      cmds += "exec SetRTTSearchRanges = " + s.rttAddress + "\r\n";
+    }
+  }
+  cmds += "g\r\n?\r\n";
+  return cmds;
+}
+
+Error classifyCommanderFailure(std::string_view diag, const project::JLinkRttSettings& s) {
+  if (containsIgnoreCase(diag, "cannot connect to j-link") ||
+      containsIgnoreCase(diag, "no j-link") ||
+      containsIgnoreCase(diag, "failed to open dll")) {
+    return {"rtt_connect_failed",
+            "未检测到 USB 连接的 J-Link 探针，请检查 USB 线缆、驱动或探针序列号；若 IDE 已占用探针，可切换为“接入已有 RTT 服务”"};
+  }
+  if (containsIgnoreCase(diag, "unknown device") || containsIgnoreCase(diag, "unspecified device")) {
+    return {"rtt_connect_failed",
+            "J-Link 不识别目标芯片型号“" + s.device + "”，请核对完整芯片名称（如 STM32F407VG、STM32G474RE）"};
+  }
+  if (containsIgnoreCase(diag, "vtref=0.000") || containsIgnoreCase(diag, "target voltage too low")) {
+    return {"rtt_connect_failed", "目标板参考电压过低（VTref = 0V），请检查目标板供电及调试接口 VTref 连接"};
+  }
+  if (containsIgnoreCase(diag, "cannot connect to target") ||
+      containsIgnoreCase(diag, "could not connect to target") ||
+      containsIgnoreCase(diag, "failed to attach")) {
+    return {"rtt_connect_failed",
+            "已识别 J-Link 探针，但无法建立目标芯片 " + s.targetInterface + " 连接，请检查 SWD/JTAG 接线、供电、复位状态或降低接口速度"};
+  }
+  return connectionError();
+}
+
 class Commander {
  public:
   ~Commander() { close(120, false); }
@@ -195,26 +294,32 @@ class Commander {
     // Commander processes stdin only after -AutoConnect, and -ExitOnError exits on a
     // failed target connect. Its redirected stdout is block-buffered. The help listing
     // reliably flushes its heading even while the process stays in interactive mode.
-    constexpr char commands[] = "exec SetRestartOnClose = 0\r\n?\r\n";
+    const std::string commands = buildCommanderStdin(s);
     DWORD n = 0;
-    if (!WriteFile(input_.get(), commands, sizeof commands - 1, &n, nullptr) || n != sizeof commands - 1)
+    if (!WriteFile(input_.get(), commands.data(), static_cast<DWORD>(commands.size()), &n, nullptr) ||
+        n != commands.size())
       return connectionError();
     return std::nullopt;
   }
 
   HANDLE process() const { return process_.get(); }
   DWORD pid() const { return pid_; }
+  const std::string& diagnostics() const { return diag_; }
   void stopJob() { job_.reset(); }
 
   // A byte budget per call keeps cancellation bounded even on verbose driver output.
   // Startup diagnostics are confined to this pipe and never enter the target log.
   void drain(bool* ready = nullptr) {
     constexpr std::string_view marker("Available commands are:");
+    constexpr size_t kMaxDiagBytes = 8192;
     char chunk[4096];
     for (int i = 0; i < 8; ++i) {
       DWORD available = 0, n = 0;
       if (!PeekNamedPipe(output_.get(), nullptr, 0, nullptr, &available, nullptr) || !available ||
           !ReadFile(output_.get(), chunk, std::min<DWORD>(sizeof chunk, available), &n, nullptr) || !n) break;
+      if (diag_.size() < kMaxDiagBytes) {
+        diag_.append(chunk, std::min<size_t>(n, kMaxDiagBytes - diag_.size()));
+      }
       if (!ready || *ready) continue;
       tail_.append(chunk, n);
       *ready = tail_.find(marker) != std::string::npos;
@@ -252,6 +357,286 @@ class Commander {
   Handle job_, process_, input_, output_;
   DWORD pid_ = 0;
   std::string tail_;
+  std::string diag_;
+};
+
+// Filters SEGGER J-Link's PC-side RTT Telnet greeting banner and active-session
+// rejection message without delaying or altering non-SEGGER / raw MCU bytes.
+class RttProtocolFilter {
+ public:
+  static constexpr std::string_view kSeggerStart = "SEGGER ";
+  static constexpr std::string_view kBusyStart = "ERROR: Connection refused - There already is an active connection";
+  static constexpr size_t kMaxBannerBytes = 512;
+  static constexpr int64_t kBannerWindowUs = 180'000;  // 180 ms max header wait
+
+  enum class Action { None, Emit, BusyRejected };
+
+  struct Outcome {
+    Action action = Action::None;
+    std::string payload;
+    bool seggerBannerStripped = false;
+  };
+
+  Outcome feed(const uint8_t* data, size_t len, int64_t us) {
+    Outcome out;
+    if (len == 0) return out;
+    if (state_ == State::PassThrough) {
+      out.action = Action::Emit;
+      out.payload.assign(reinterpret_cast<const char*>(data), len);
+      return out;
+    }
+    if (state_ == State::Rejected) return out;
+
+    if (state_ == State::SkipOptionalBlankLf) {
+      size_t offset = 0;
+      if (us - startUs_ <= kBannerWindowUs) {
+        if (data[0] == '\r') {
+          if (len == 1) {
+            state_ = State::SkipSingleLf;
+            return out;
+          }
+          if (data[1] == '\n') offset = 2;
+        } else if (data[0] == '\n') {
+          offset = 1;
+        }
+      }
+      state_ = State::PassThrough;
+      if (offset < len) {
+        out.action = Action::Emit;
+        out.payload.assign(reinterpret_cast<const char*>(data + offset), len - offset);
+      }
+      return out;
+    }
+
+    if (state_ == State::SkipSingleLf) {
+      size_t offset = 0;
+      if (us - startUs_ <= kBannerWindowUs && data[0] == '\n') {
+        offset = 1;
+      } else {
+        out.payload.push_back('\r');
+      }
+      state_ = State::PassThrough;
+      if (offset < len) {
+        out.payload.append(reinterpret_cast<const char*>(data + offset), len - offset);
+      }
+      if (!out.payload.empty()) out.action = Action::Emit;
+      return out;
+    }
+
+    if (startUs_ == 0) startUs_ = us;
+    buf_.append(reinterpret_cast<const char*>(data), len);
+
+    const bool maybeSegger = prefixMatches(buf_, kSeggerStart);
+    const bool maybeBusy = prefixMatches(buf_, kBusyStart);
+    if (!maybeSegger && !maybeBusy) {
+      return flushToPassThrough();
+    }
+
+    if (maybeBusy) {
+      if (buf_.size() >= kBusyStart.size()) {
+        state_ = State::Rejected;
+        buf_.clear();
+        out.action = Action::BusyRejected;
+        return out;
+      }
+      if (us - startUs_ > kBannerWindowUs) return flushToPassThrough();
+      return out;
+    }
+
+    // maybeSegger: look for "Real time terminal output" + "Process: ...\n"
+    const size_t markerPos = buf_.find("Real time terminal output");
+    if (markerPos != std::string::npos) {
+      const size_t procPos = buf_.find("Process: ", markerPos);
+      if (procPos != std::string::npos) {
+        const size_t lfPos = buf_.find('\n', procPos);
+        if (lfPos != std::string::npos) {
+          out.seggerBannerStripped = true;
+          size_t endPos = lfPos + 1;
+          if (endPos == buf_.size()) {
+            state_ = State::SkipOptionalBlankLf;
+            buf_.clear();
+            return out;
+          }
+          if (buf_[endPos] == '\r') {
+            if (endPos + 1 == buf_.size()) {
+              state_ = State::SkipSingleLf;
+              buf_.clear();
+              return out;
+            }
+            if (buf_[endPos + 1] == '\n') endPos += 2;
+          } else if (buf_[endPos] == '\n') {
+            endPos += 1;
+          }
+          state_ = State::PassThrough;
+          if (endPos < buf_.size()) {
+            out.action = Action::Emit;
+            out.payload = buf_.substr(endPos);
+          }
+          buf_.clear();
+          return out;
+        }
+      }
+    }
+
+    if (buf_.size() > kMaxBannerBytes || us - startUs_ > kBannerWindowUs) {
+      return flushToPassThrough();
+    }
+    return out;
+  }
+
+  Outcome onTick(int64_t us) {
+    if (state_ == State::Inspect && !buf_.empty() && us - startUs_ > kBannerWindowUs) {
+      return flushToPassThrough();
+    }
+    if (state_ == State::SkipSingleLf && us - startUs_ > kBannerWindowUs) {
+      state_ = State::PassThrough;
+      Outcome out;
+      out.action = Action::Emit;
+      out.payload = "\r";
+      return out;
+    }
+    if (state_ == State::SkipOptionalBlankLf && us - startUs_ > kBannerWindowUs) {
+      state_ = State::PassThrough;
+    }
+    return {};
+  }
+
+  Outcome flushOnEof() {
+    if (state_ == State::Inspect && !buf_.empty()) return flushToPassThrough();
+    if (state_ == State::SkipSingleLf) {
+      state_ = State::PassThrough;
+      Outcome out;
+      out.action = Action::Emit;
+      out.payload = "\r";
+      return out;
+    }
+    state_ = State::PassThrough;
+    return {};
+  }
+
+ private:
+  enum class State { Inspect, SkipOptionalBlankLf, SkipSingleLf, PassThrough, Rejected };
+
+  static bool prefixMatches(std::string_view buf, std::string_view prefix) {
+    const size_t n = std::min(buf.size(), prefix.size());
+    return buf.substr(0, n) == prefix.substr(0, n);
+  }
+
+  Outcome flushToPassThrough() {
+    state_ = State::PassThrough;
+    Outcome out;
+    if (!buf_.empty()) {
+      out.action = Action::Emit;
+      out.payload = std::move(buf_);
+      buf_.clear();
+    }
+    return out;
+  }
+
+  State state_ = State::Inspect;
+  int64_t startUs_ = 0;
+  std::string buf_;
+};
+
+std::string buildTelnetConfigStr(const std::string& rttAddress) {
+  if (rttAddress.empty()) return {};
+  if (rttAddress.find(' ') == std::string::npos) {
+    return "$$SEGGER_TELNET_ConfigStr=SetRTTAddr;" + rttAddress + "$$";
+  }
+  return "$$SEGGER_TELNET_ConfigStr=SetRTTSearchRanges;" + rttAddress + "$$";
+}
+
+Error busyRttError() {
+  return {"rtt_busy", "RTT 端口拒绝连接：已有其他 RTT 客户端（如 J-Link RTT Viewer / Ozone）占用该会话，请关闭占用程序后重试"};
+}
+
+// Bridge mode RTT transport: wraps TcpClientTransport with SEGGER Telnet banner
+// stripping, active-connection conflict detection, and optional Telnet RTT config.
+class BridgeRttTransport final : public Transport, private Sink {
+ public:
+  explicit BridgeRttTransport(const project::JLinkRttSettings& s)
+      : settings_(s),
+        stream_(makeTcpClientTransport({s.host, s.port, s.connectTimeoutMs})) {}
+  ~BridgeRttTransport() override { shutdown(2000); }
+
+  std::optional<Error> open(const std::atomic<bool>& cancel, Endpoint& endpoint) override {
+    return stream_->open(cancel, endpoint);
+  }
+  void start(Sink* sink) override {
+    sink_ = sink;
+    stream_->start(this);
+  }
+  WriteResult write(uint64_t peerId, const uint8_t* data, size_t len) override {
+    if (rejected_.load()) {
+      WriteResult r;
+      r.error = busyRttError();
+      return r;
+    }
+    return stream_->write(peerId, data, len);
+  }
+  void requestStop() override {
+    stopRequested_.store(true);
+    if (stream_) stream_->requestStop();
+  }
+  bool shutdown(int timeoutMs) override {
+    stopRequested_.store(true);
+    return stream_ ? stream_->shutdown(timeoutMs) : true;
+  }
+
+ private:
+  void sendBridgeConfigIfNeeded(bool bannerStripped) {
+    if (!bannerStripped || configSent_ || settings_.rttAddress.empty()) return;
+    configSent_ = true;
+    const std::string cfg = buildTelnetConfigStr(settings_.rttAddress);
+    if (!cfg.empty()) {
+      stream_->write(0, reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size());
+    }
+  }
+
+  void applyOutcome(const RxInfo& info, const RttProtocolFilter::Outcome& out, int64_t us) {
+    sendBridgeConfigIfNeeded(out.seggerBannerStripped);
+    if (out.action == RttProtocolFilter::Action::Emit && !out.payload.empty()) {
+      sink_->onReceive(info, reinterpret_cast<const uint8_t*>(out.payload.data()), out.payload.size(), us);
+    } else if (out.action == RttProtocolFilter::Action::BusyRejected) {
+      rejected_.store(true);
+      if (!stopRequested_.load() && !stopReported_.exchange(true)) {
+        sink_->onStopped(false, busyRttError(), us);
+      }
+    }
+  }
+
+  void onReceive(const RxInfo& info, const uint8_t* data, size_t len, int64_t us) override {
+    applyOutcome(info, filter_.feed(data, len, us), us);
+  }
+  void onTick(int64_t us) override {
+    applyOutcome(RxInfo{}, filter_.onTick(us), us);
+    sink_->onTick(us);
+  }
+  void onStopped(bool orderly, const Error& reason, int64_t us) override {
+    if (orderly) {
+      const auto flushed = filter_.flushOnEof();
+      if (flushed.action == RttProtocolFilter::Action::Emit && !flushed.payload.empty()) {
+        sink_->onReceive(RxInfo{}, reinterpret_cast<const uint8_t*>(flushed.payload.data()), flushed.payload.size(), us);
+      }
+    }
+    if (!stopRequested_.load() && !stopReported_.exchange(true)) {
+      if (rejected_.load()) sink_->onStopped(false, busyRttError(), us);
+      else sink_->onStopped(orderly, reason, us);
+    }
+  }
+  void onPeerConnected(const Peer&, int64_t) override {}
+  void onPeerDisconnected(uint64_t, const Error&, int64_t) override {}
+  void onPeerRejected(const Peer&, const Error&, int64_t) override {}
+  void onLineError(const std::vector<std::string>&, int64_t) override {}
+
+  project::JLinkRttSettings settings_;
+  std::unique_ptr<Transport> stream_;
+  Sink* sink_ = nullptr;
+  RttProtocolFilter filter_;
+  bool configSent_ = false;
+  std::atomic<bool> stopRequested_{false};
+  std::atomic<bool> stopReported_{false};
+  std::atomic<bool> rejected_{false};
 };
 
 class UsbRttTransport final : public Transport, private Sink {
@@ -272,7 +657,10 @@ class UsbRttTransport final : public Transport, private Sink {
     Endpoint peer;
     while (!cancel.load() && msLeft(deadline) > 0) {
       child->drain(&ready);
-      if (WaitForSingleObject(child->process(), 0) == WAIT_OBJECT_0) return connectionError();
+      if (WaitForSingleObject(child->process(), 0) == WAIT_OBJECT_0) {
+        child->drain(&ready);  // capture final diagnostic lines flushed right before exit
+        return classifyCommanderFailure(child->diagnostics(), settings_);
+      }
       if (ready && !connected) {
         stream = makeTcpClientTransport({"127.0.0.1", port, static_cast<uint32_t>(std::max(1, std::min(80, msLeft(deadline))))});
         if (auto err = stream->open(cancel, peer)) {
@@ -305,9 +693,13 @@ class UsbRttTransport final : public Transport, private Sink {
   WriteResult write(uint64_t peerId, const uint8_t* data, size_t len) override {
     return stream_->write(peerId, data, len);
   }
-  void requestStop() override { if (stream_) stream_->requestStop(); }
+  void requestStop() override {
+    stopRequested_.store(true);
+    if (stream_) stream_->requestStop();
+  }
 
   bool shutdown(int timeoutMs) override {
+    stopRequested_.store(true);
     const int64_t deadline = clock::monotonicUs() + int64_t{std::max(0, timeoutMs)} * 1000;
     if (stream_) streamOk_ = stream_->shutdown(msLeft(deadline));
     if (commander_) {
@@ -324,17 +716,34 @@ class UsbRttTransport final : public Transport, private Sink {
   }
 
  private:
+  void applyOutcome(const RxInfo& info, const RttProtocolFilter::Outcome& out, int64_t us) {
+    if (out.action == RttProtocolFilter::Action::Emit && !out.payload.empty()) {
+      sink_->onReceive(info, reinterpret_cast<const uint8_t*>(out.payload.data()), out.payload.size(), us);
+    } else if (out.action == RttProtocolFilter::Action::BusyRejected) {
+      if (!stopRequested_.load() && !stopReported_.exchange(true)) {
+        sink_->onStopped(false, busyRttError(), us);
+      }
+    }
+  }
+
   // All callbacks run on the TCP reader. Commander stderr/stdout can contain driver
   // diagnostics at any time. Drain them on the reader tick without emitting RX data.
   void onReceive(const RxInfo& info, const uint8_t* data, size_t len, int64_t us) override {
-    sink_->onReceive(info, data, len, us);
+    applyOutcome(info, filter_.feed(data, len, us), us);
   }
   void onTick(int64_t us) override {
     commander_->drain();
+    applyOutcome(RxInfo{}, filter_.onTick(us), us);
     sink_->onTick(us);
   }
   void onStopped(bool, const Error& reason, int64_t us) override {
-    sink_->onStopped(false, {"device_lost", "J-Link RTT 会话已中断，请检查探针和目标板。" + reason.message}, us);
+    const auto flushed = filter_.flushOnEof();
+    if (flushed.action == RttProtocolFilter::Action::Emit && !flushed.payload.empty()) {
+      sink_->onReceive(RxInfo{}, reinterpret_cast<const uint8_t*>(flushed.payload.data()), flushed.payload.size(), us);
+    }
+    if (!stopRequested_.load() && !stopReported_.exchange(true)) {
+      sink_->onStopped(false, {"device_lost", "J-Link RTT 会话已中断，请检查探针和目标板。" + reason.message}, us);
+    }
   }
   // A client byte stream has no incoming peers or serial line status.
   void onPeerConnected(const Peer&, int64_t) override {}
@@ -347,6 +756,9 @@ class UsbRttTransport final : public Transport, private Sink {
   std::unique_ptr<Commander> commander_;
   std::unique_ptr<Transport> stream_;
   Sink* sink_ = nullptr;
+  RttProtocolFilter filter_;
+  std::atomic<bool> stopRequested_{false};
+  std::atomic<bool> stopReported_{false};
   bool streamOk_ = true, processOk_ = true;
 };
 
@@ -356,8 +768,12 @@ std::unique_ptr<Transport> detail::makeUsbRttTransport(const project::JLinkRttSe
   return std::make_unique<UsbRttTransport>(s, path);
 }
 
+std::wstring detail::findInstalledJLinkCommander() {
+  return registeredCommander();
+}
+
 std::unique_ptr<Transport> makeJLinkRttTransport(const project::JLinkRttSettings& s) {
-  if (s.mode == "bridge") return makeTcpClientTransport({s.host, s.port, s.connectTimeoutMs});
+  if (s.mode == "bridge") return std::make_unique<BridgeRttTransport>(s);
   return detail::makeUsbRttTransport(s, registeredCommander());
 }
 

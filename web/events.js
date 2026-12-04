@@ -4,7 +4,7 @@
 // ticket is signed from the last processed ID (backoff 1, 2, 5, 10 s). 15 s without
 // any message counts as a drop. Gaps get a notice and a fresh snapshot.
 import { api } from './api.js';
-import { S, emit, setSync, applyEvent, applySnapshot } from './state.js';
+import { S, on, emit, setSync, applyEvent, applySnapshot } from './state.js';
 import { reconcile } from './ops.js';
 
 const BACKOFF_MS = [1000, 2000, 5000, 10000];
@@ -16,6 +16,8 @@ let watchdog = 0;
 let stopped = true;
 let generation = 0;
 let handlers = { onExpired() {}, onShutdown() {}, onSnapshot() {} };
+
+on('settingsConflict', () => { if (!stopped) resync('settings_revision_conflict'); });
 
 export function startEvents(h) {
   handlers = { ...handlers, ...h };

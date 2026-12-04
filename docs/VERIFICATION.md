@@ -1,5 +1,110 @@
 # 开发与验证记录
 
+## 0.8.0 · 左侧通道一键直切接收视图与 J-Link RTT 日志等级五色高亮
+
+2026-12-04 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2、Node.js `v24.16.0`、Google Chrome `158.0.8127.108`）上按用户需求与《项目开发流程规范文档》完成左侧通道交互直切优化、J-Link RTT 接收日志按前缀等级五色区分高亮及全量软件自动化回归。
+
+| 优化项 | 实际实现与验证结果 |
+|---|---|
+| 点击左侧通道直接切换终端接收视图 | 点击左侧通道栏任意通道卡片/图标（`.chan.ch-card`）时，在选中当前通道的同时立即将终端顶部通道筛选（`#filter-channel`）同步切换至该通道并刷新报文列表（即便当前已选中该通道但用户曾临时切到「全部通道」，再次点击左侧卡片也会立即切回单通道接收视图；在「分析」或「设置」页点击左侧通道自动切回「终端」视图，在「协议」或「波形」页点击则保持当前页并切换目标通道；同时处理 `POST /channels` HTTP 201 早于 SSE `project.updated` 到达时的延迟同步）。保留顶部「全部通道」下拉项以兼容多通道混排观察。 |
+| J-Link RTT 接收日志等级五色区分 | 针对 `jlinkRtt` 通道的 `RX` 文本视图（`自动` 与 `文本` 模式），自动识别行首（含可选前导空白、时间戳括号 `[12.34]`、`[I/TAG]` 及格式化 ANSI CSI 转义前缀）日志等级并分级着色：`I/` → 蓝色（亮 `#0068bd` `5.653:1` / 暗 `#48bfff` `8.250:1`）、`D/` → 绿色（亮 `#147a38` `5.425:1` / 暗 `#3ad16a` `8.523:1`）、`W/` → 橙黄色（亮 `#9e4d00` `5.974:1` / 暗 `#ffb02e` `9.329:1`）、`E/` → 红色（亮 `#c4231c` `5.826:1` / 暗 `#ff6259` `5.794:1`）、其他前缀 → 紫色（亮 `#7b35b5` `6.957:1` / 暗 `#c78aff` `6.901:1`）。单包内跨多行不同等级日志自动按行合并渲染，切换 `Hex` 模式自动还原字节视图，非 RTT 通道与 `TX` 行不受影响。 |
+| 全量自动化回归与视觉核查 | C++ CTest **10/10 套件通过**（250 用例、11,603 项检查，0 失败）；Node 前端全量回归 **131/131 通过**（`test_web` 20 + `test_file_send` 63 + `test_waveform` 33 + `test_send_workflow` 15，0 失败）；真实 Chrome E2E `tools/test_browser.mjs` **19/19 步骤通过**（报告位于 `build-release/browser-verification-0.8.0/results.json`，0 页面异常、0 非预期控制台报错、0 CSP 违规、0 外部网络请求），人工复核 `rtt-terminal-dark.png` 与 `rtt-terminal-light.png` 五色显示清晰、无遮挡错位。真实硬件未验收边界与 0.7.0 一致（见下节）。 |
+
+便携交付目录与校验留档：`release/EmbeddedDebugTerminal-0.8.0-win64/`、`release/EmbeddedDebugTerminal-0.8.0-win64.zip`、`release/SHA256SUMS-0.8.0.txt`、`release/PACKAGE_VERIFICATION-0.8.0.json`。
+
+## 0.7.0 · 全模式帧尾校验、串口 DTR/RTS 控制、多条发送、文件分包与 VOFA+ 波形示波器
+
+2026-12-04 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2、Node.js `v24.16.0`、Google Chrome `158.0.8127.108`）上按批准计划与《项目开发流程规范文档》完成 v0.7.0 全部软件功能、竞态加固、原生控制 helper 接线及全量软件自动化回归。
+
+### 自动化测试结果（2026-12-04 最终构建）
+
+- **原生 Release 全量构建**：`cmake --build build-release --parallel 4 --target all edt_dev_server`，零警告、零错误。
+- **C++ CTest 全量回归**：**10/10 套件通过，250 个用例、11,603 项检查，0 失败**（总耗时 8.74 s，详细日志见 `build-release/Testing/Temporary/LastTest.log`）。
+- **前端 Node 全量回归**：`node --test tests/test_web.mjs tests/test_file_send.mjs tests/test_waveform.mjs tests/test_send_workflow.mjs`，**130/130 用例通过，0 失败 / 0 取消 / 0 跳过**（总耗时 0.91 s）；全部 `web/*.js` `node --check` 与 `git diff --check` 零错误。
+- **真实 Chrome 端到端回归**：`tools/test_browser.mjs`（报告位于 `build-release/browser-verification-0.7.0-final/results.json`），**19/19 步骤通过**；`pageErrors = 0`、`consoleErrors = 0`（预期负向 API 测试的 501/409 状态除外）、`cspViolations = 0`、`actualExternalNetworkRequests = 0`、`serialPortsOpened = 0`。
+
+| 自动化套件 | 用例数 | 检查 / 断言 | 核心验证覆盖 |
+|---|---:|---:|---|
+| `test_core` | 64 | 1314 | 认证、一次性码/票据、会话到期、事件历史/配额、操作终态、字节编码、随机数、时间 |
+| `test_api` | 17 | 4922 | HTTP/SSE 认证、Host/Origin、CSP/白名单、`/channels/{id}/lines` 严格类型/硬件 RTS 门禁/异步 `serialLines` 操作、`multiSend` 与 `projectGeneration` 契约 |
+| `test_lifecycle` | 13 | 1725 | DTR/RTS 逐引脚未知、普通失败/异常不回滚、close/device_lost/control_timeout 竞态、write→lines→write 串行、排队取消且 `bytesWritten=null`、全确认但非 live 时 `result.modemLines=null` |
+| `test_net` | 20 | 384 | Winsock 回环 TCP/UDP、多对端、EOF/reset、取消与句柄卫生 |
+| `test_serial` | 16 | 424 | SetupAPI 枚举、非法参数与未打开串口门禁、窄函数指针 fake 注入覆盖 `runSerialLineControl` 立即/异步成功、ResetEvent/issue/wait 错误、stop/timeout、CancelIoEx 完成与未完成、`ERROR_IO_INCOMPLETE`、完成优先竞态、卡死禁止复用及迟到完成内存存活 |
+| `test_modbus` | 44 | 563 | 8 功能码编解码、CRC/MBAP、半帧/粘帧/残帧与异常边界 |
+| `test_modbus_txn` | 26 | 261 | 正常/异常/超时/迟到/重复/归属不明与旧请求隔离 |
+| `test_engine_modbus` | 11 | 797 | 真实 Engine ADU 实发、分段应答、互斥、未知写入与取消 |
+| `test_project` | 31 | 969 | 旧版 v1 逐字节 roundtrip 兼容、`multiSend` 内部 null/伪装整数/100–101 emoji/65536–65537 UTF-8 字节/非法 UTF-8/空非默认模型拦截及无损拒绝保存 |
+| `test_engine_project` | 8 | 244 | 工程加载/保存异步边界与 `projectGeneration` `0→1→2` 递增（settings/save 不变） |
+| `tests/test_web.mjs` | 19 | — | 基础字节/预设/Modbus 预览与确认/两步式弹窗/RTT/终端流式解码/v0.7 流水线与模块冒烟 |
+| `tests/test_file_send.mjs` | 63 | — | 16 MiB O(1) 惰性 `Blob.slice`、7 档包长、UDP 上限、读/发/延时中途停止、部分/未知/非法写入数零重发、epoch/选择/重入隔离 |
+| `tests/test_waveform.mjs` | 33 | — | FireWater/JustFloat/CustomFrame 有界流式解析、跨包 1B 拆包、>64 KiB 批次不截断、5000×16 环/CSV、TCP/UDP 来源 LRU 隔离、暂停/gap 边界、Canvas 极值容错与真实 `text()` 响应快捷调参 |
+| `tests/test_send_workflow.mjs` | 15 | — | 真实模块集成回归：4.1 迟到 202 跨代际/换实例/同代际 `snapshotSerial` 只读 `reconcile` 与 GET 重试；4.2 排队 multi PUT 防盲覆盖外部更新；4.3 旧 multi ACK 冲突保留草稿、后续改名不丢草稿、取消/采用/确认覆盖分支；4.4 数字快捷键非数字/IME/Dead/NumLock 关/修饰键/弹窗/抽屉守卫；1 MiB 含转义上限与 fatal UTF-8 导入 |
+
+### 真实浏览器端到端与视觉/对比度核查（Chrome 158.0.8127.108）
+
+| 验证维度 | 实际结果 |
+|---|---|
+| 全模式换行 + 自动校验 | Hex 模式下启用 CRLF + Sum8 跳 2 B，实发 `AA 55 C9 01 01`，独立 TCP 对端逐字节实收 `AA 55 C9 01 01 CB 0D 0A`；空输入禁发不追加字节。 |
+| 多条发送、快捷键与 JSON 往返 | 2 页多条单发/勾选序列/循环运行期间控件只读/停止停发/修改顶部帧尾自动停发；主键盘数字与输入聚焦下 `Alt+1` 正常触发，`End` 非数字键不发；实际浏览器下载 `exported-multisend.json` 核对 `edt.multiSend.v1` schema 后重新上传导入并刷新页面验证回放一致；工程保存落盘并重新加载验证全部通道停止、计数归零、多条配置完整恢复。 |
+| 文件分包与中途停止 | 300 B / 128 B 完整发送与独立 TCP 对端逐字节一致；1024 B / 64 B / 45 ms 中途停止后对端实收精确整包前缀，确认字节数准确且无后续补包。 |
+| VOFA+ 波形、Canvas 与来源隔离 | FireWater（忽略日志行、识别 `temp`/`pwm`、暂停不采样、滚轮缩放、拖拽平移、十字准星、图例实时更新）、JustFloat（11 B 拆包、错位尾/NaN 丢弃并自愈）、CustomFrame（非法帧头中文报错、`scale=0` 精确输出 `0`、坏校验丢弃、实际下载 CSV 文件核对内容）；Canvas 实测绘制多色像素且切换深/浅主题背景像素同步重绘；固定监听 TCP 通道同时选中 UDP 通道时快捷调参仅发往 UDP 对端；双 UDP 端口交错分片推流无跨来源污染。 |
+| 对比度、窄窗与人工看图 | WCAG 约定色对实测最小值：亮色正文 `≥13.396:1`、辅助字 `≥5.720:1`、主按钮 `5.338:1`、控件/焦点 `≥4.065:1`；暗色正文 `≥11.991:1`、辅助字 `≥5.895:1`、主按钮 `4.995:1`、控件/焦点 `≥4.147:1`；`prefers-reduced-motion: reduce` 过渡 `0s`。多条、文件、CustomFrame 与波形面板在 `640×720` 与 `640×360`（200% 等效内容几何）下 `scrollWidth ≤ innerWidth`（横向溢出 `0 px`）。已人工查阅 `terminal-light.png`、`multisend-light.png`、`filesend-light.png`、`waveform-light.png`、`waveform-dark.png`、`multisend-narrow.png`、`waveform-narrow.png`、`reflow-200-dark.png`，无遮挡错位。 |
+
+### v0.7.0 仍未验收项（人工 / 真实硬件缺口）
+
+> 以下项目在当前自动化环境中未实测，**明确记为未验收**；历史 0.6.0 CH340 压测记录不能用来替代 v0.7.0 新增引脚控制、文件分包或波形功能的真机验收。
+
+| 项目 | 当前状态与待补测条件 |
+|---|---|
+| 真实串口 DTR / RTS 电气电平与 RTS/CTS 硬件流控 | **未验收**（本轮未打开物理串口，避免 DTR 误复位外部设备；须在代表性 USB 转串口适配器上实测电平变化、流控保护与部分失败表现） |
+| USB 串口热拔插与驱动阻塞恢复 | **未验收**（须在真实硬件上验证运行态/引脚控制中途热拔插 `device_lost` 及关闭释放） |
+| 真实 J-Link 探针 + 目标板 RTT 通道 0 | **未验收**（浏览器回归使用本机 TCP 桥接回环，未连接实体 J-Link 与 MCU） |
+| Windows 原生文件对话框与通知区域托盘交互 | **未验收**（浏览器回归使用固定路径 test picker，未自动化人工操作原生对话框、托盘菜单重开/退出及 Explorer 重启恢复） |
+| 无开发环境的 Windows 10/11 普通用户离线机器 | **未验收**（已通过 `objdump -p` 与逐文件校验核实仅依赖 Windows 系统 DLL，仍须在干净离线机上实跑） |
+| 浏览器原生 200% 缩放 UI 与边缘/其他浏览器、MSVC 独立构建 | **未验收**（自动化仅覆盖 Chrome `640×360` 等效内容几何及 MinGW-w64 GCC 13.1.0 构建） |
+| 真实高频推流下的持续 60 FPS 与原版 VOFA+ 互操作实测 | **未验收**（本版仅验证有界流式解析、可见时 RAF 合帧与协议算法向量，不承诺任意设备稳定 60 FPS） |
+
+便携交付目录与校验留档：`release/EmbeddedDebugTerminal-0.7.0-win64/`、`release/EmbeddedDebugTerminal-0.7.0-win64.zip`、`release/SHA256SUMS-0.7.0.txt`、`release/PACKAGE_VERIFICATION-0.7.0.json`。
+
+## 0.6.0 · LinkScope 全高紧凑终端重构（侧栏收纳状态卡 · 释放串口数据视口）
+
+2026-12-03 在 Windows 11 x64 上按新版紧凑原型 `嵌入式调试助手UI (3).html` 与《项目开发流程规范文档》完成布局精简重构，解决主区顶部横幅与统计条占用串口数据空间的问题，并通过全量自动化回归（CTest **10/10**、前端单测 **15/15**、官方 Chrome E2E **18/18**）及外接 `USB-SERIAL CH340 (COM12)` 大数据量压测与视口几何核验。
+
+| 验证路径 | 实际结果 |
+|---|---|
+| 侧栏当前通道卡与无横幅全高终端 | 1) 将原主区顶部的通道状态、编辑/删除/导出操作、2×2 实时迷你统计（接收字节、发送字节、实时 `帧/分`、错误帧高亮）及带电源图标的「建立连接 / 断开连接」主按钮整体收纳至左侧 236 px 通道栏底部的 `.cur-card`（无通道时自动隐藏以保持空态清爽），工程卡精简为紧凑双行；2) 桌面端终端页完全隐藏顶部页头（`pagebarDisplayOnTerminal = "none"`），将通道圆点、简称与参数胶囊（`.term-id`）内嵌至单行终端工具栏最左侧；3) 协议、分析与设置页改用 30 px 单行轻量细页头（`.pagebar`），协议页右侧帧记录面板改为全高自适应内滚（`.frame-panel`），分析页 SVG 吞吐趋势图增高至 `220 px`。 |
+| 串口数据可视高度实测与自动换行保持 | 在 `1440×900` 视口实测：终端报文区顶部起点从旧版约 `280 px` 上移至 **`98 px`**，日志可视高度提升至 **`576 px`（增加约 `182 px` / `+46%`，同屏单行容量达 16+ 行）**；同时完整保留默认开启的到边界自动换行（`#btn-wrap`）与 `> 4096 B` 超长流多行切分，`clientWidth = 1096 px`、`scrollWidth = 1096 px`（**横向溢出 `0 px`**）。窄窗（`≤ 760 px`）与 `200%` 缩放等效视口（`640×360`）下细页头自动保留抽屉菜单与快捷连接入口，Tab 焦点闭环与键盘可达性零回归。 |
+| CH340（COM12）硬件压测与全量回归 | 外接 `USB-SERIAL CH340 (COM12)`（TX–RX 短接）复测 **6/6 全通**（报告位于 `build-release/ch340-stress-0.6.0/ch340-stress-report.json`）：五档波特率（`9600`–`1000000` bps）100% 逐字节一致；`921600 bps` 下 `4 KiB`（`84 ms`）、`16 KiB`（`251 ms`）、`64 KiB`（`856 ms`，`74.8 KiB/s`）及 200 帧连续 UTF-8 突发压测零丢包、零线路错误、渲染帧延迟 `2.2 ms`；全量 8 张 `ui-060-*.png` 截图人工核对无遮挡无错位，0 CSP 违规、0 外部网络请求。 |
+
+可运行目录为 `release/EmbeddedDebugTerminal-0.6.0-win64/`，便携包为 `release/EmbeddedDebugTerminal-0.6.0-win64.zip`。
+
+## 0.5.0 · LinkScope 原型级矢量 UI、终端到边界自动换行、J-Link RTT 驱动加固与 CH340 大数据压测
+
+2026-12-03 在 Windows 11 x64 上按《项目开发流程规范文档》完成参考 HTML 原型视觉与矢量图标全面对齐、终端默认**到边界自动换行**与超长连续流（> 4096 B）多行切分渲染、SEGGER J-Link RTT 驱动与协议深度加固、全量自动化回归（C++ CTest **10 套 / 230 个用例 / 8,269 项检查 0 失败**、Node 前端行为单测 **15/15**、官方 Chrome E2E **18/18**）以及外接 `USB-SERIAL CH340 (COM12)`（TX–RX 短接）的大数据量发送与突发压力实测。
+
+| 验证路径 | 实际结果 |
+|---|---|
+| LinkScope 参考原型与矢量图标重构 | 对齐参考原型视觉体系：统一采用 Lucide 几何 24×24 纯 `createElementNS` 矢量线框图标（剔除粗糙 Unicode 符号，严格零外链、零 `innerHTML`）、60 px 窄图标栏 + 236 px 通道卡片栏、Aurora 三色径向渐变横幅、柔和填充连接/断开按钮（`.btn-green` / `.btn-red`）、苹果风 `.sw` 拨动开关（协议解析绑定）、下拉框内置矢量箭头、两步式 Centered Sheet 通道弹窗与 60 秒 SVG 实时吞吐量面积曲线。全量 8 张 `1440×900` 亮/暗视图截图复核无错位，0 CSP 违规、0 外部网络请求。 |
+| 终端到边界自动换行与超长流分行渲染 | 五列终端表格默认开启 `#btn-wrap`（`自动换行`，`aria-pressed="true"`），`.row .bytes` 采用 `white-space: pre-wrap; overflow-wrap: anywhere`，彻底消除横向滚动条；复现用户 `COM12 · 115200 8N1` 下 58 B 与 244 B 报文场景，实测 `clientWidth = 1092 px`、`scrollWidth = 1092 px`（**横向溢出 `0 px`**，行高自动扩展为 `63 px` / `189 px`），尾部字节无需左右拖动即可完整显示；点击 `自动换行` 可随时切换回 `.msglist.nowrap` 单行横向滚动模式（`overflowPx = 4525 px`）。单次超过 `4096 B` 的连续流突发自动按 `4096 B` 连续切分多行（上限 32 片 / 128 KiB），零尾部截断。 |
+| J-Link RTT 驱动与协议层深度优化 | 1) **多源受信查找**：`src/native/hal/rtt.cpp` 按 `HKLM`/`HKCU`（64 位与 `WOW6432` 视图）及官方 `%ProgramW6432%`/`%ProgramFiles%`/`%ProgramFiles(x86)%\SEGGER\JLink*`（按版本号倒序优先新版）自动定位 `JLink.exe`，严禁读取 `PATH`/当前目录；2) **自动启动内核与控制块定位**：连接后自动下发 `exec SetRestartOnClose = 0`、可选 `exec SetRTTAddr` / `exec SetRTTSearchRanges`（前后端均支持 `0x<地址>` 或 `0x<起始> 0x<长度>` 严格校验）及 `g`（Go，防止连接后 MCU 停机导致无 RTT 输出）；3) **协议净化与占用检测**：USB 与桥接双模式内置 `RttProtocolFilter`，静默剥离 SEGGER PC 端 `Real time terminal output ... Process:` 握手横幅而不污染目标原始字节，桥接配置 `rttAddress` 时自动下发 `$$SEGGER_TELNET_ConfigStr=...$$`，识别多客户端冲突并映射为 `rtt_busy`；4) **本机 J-Link V8.74 实测**：在未插物理 J-Link 探针环境下实调本机 `C:\Program Files\SEGGER\JLink_V874\JLink.exe`，准确返回中文诊断 `未检测到 USB 连接的 J-Link 探针…` 并干净回收作业对象；实际物理 J-Link 探针与目标 MCU 板卡留待用户接入硬件时复核。 |
+| CH340（COM12）多波特率、大数据发送与 200 帧并发压测 | 外接 `USB-SERIAL CH340 (COM12)`（TX–RX 短接）浏览器端到端实测 **6/6 全通**（报告位于 `build-release/ch340-stress-0.5.0/ch340-stress-report.json`）：1) `9600` / `115200` / `460800` / `921600` / `1000000` bps 五档波特率含 `0x00/0xFF/0x7F/0x80/0xFE` 边界字节与中文 UTF-8 混合帧 **100% 逐字节精确回环**；2) `921600 bps` 大数据量单次发送实测：**`4,096 B`（`83 ms`，`48.2 KiB/s`）、`16,384 B`（`247 ms`，`64.8 KiB/s`）、`65,536 B / 64 KiB`（`857 ms`，`74.7 KiB/s`）全部 `txBytes === rxBytes` 100% 零丢包、零线路错误（`lineErrors = 0`）**；3) **200 帧连续高频 UTF-8 中文日志突发压测**（共 `16,400 B`，中途执行暂停滚动与恢复滚动交互）：100% 字节无损、零 `U+FFFD` 乱码、DOM 行数受控（`421 ≤ 2000`）、横向溢出 `0 px`、渲染帧延迟 `rafLatencyMs = 1.8 ms`。 |
+| 全量自动化回归与 WCAG AA 对比度 | CTest 10/10（230 用例、8,269 项检查）、`tests/test_web.mjs` 15/15、官方 `tools/test_browser.mjs` 18/18 全部通过（报告位于 `build-release/browser-verification-0.5.0/results.json`）。实测对比度：亮色正文 `≥13.396:1`、辅助字 `≥5.720:1`、主按钮 `5.338:1`、控件/焦点 `≥4.065:1`；暗色正文 `≥11.991:1`、辅助字 `≥5.895:1`、主按钮 `4.995:1`、控件/焦点 `≥4.147:1`；`prefers-reduced-motion: reduce` 过渡时长 `0s`。 |
+
+可运行目录为 `release/EmbeddedDebugTerminal-0.5.0-win64/`，便携包为 `release/EmbeddedDebugTerminal-0.5.0-win64.zip`。
+
+## 0.4.0 · LinkScope 工作台 UI 全面重构、4 KiB 流式读缓冲优化与 CH340 深度硬件测试
+
+2026-12-03 在 Windows 11 x64 上按《项目开发流程规范文档》完成 LinkScope 视觉与交互全面升级、串口 HAL `4 KiB` 读缓冲延迟优化、全量自动化回归（C++ CTest 10/10、前端单测 15/15、官方 Chrome E2E 18/18）以及基于外接 `USB-SERIAL CH340 (COM12)`（TX–RX 短接）的 **9 维度 76 项深度硬件测试**与 **Chrome 真机 UI 联调验收（4/4）**。
+
+| 验证路径 | 实际结果 |
+|---|---|
+| LinkScope 完整 UI 落地 | 实现 60 px 窄图标栏（渐变品牌徽标、悬停浮层提示、左指示条、底部外观切换）+ 236 px 通道栏（渐变通道类型图标、角标状态点、实时帧数、底部渐变工程卡片与统一 `+ 添加通道` 按钮）、Aurora 三色径向渐变横幅、终端 4 卡片迷你统计条（接收/发送字节、近 60 秒实时 `帧/分`、错误帧）、20 px 圆角五列终端面板与聚焦环 Composer 发送栏、`Ctrl+K` 快捷过滤、本地 `.log` 导出、Modbus 实时 CRC16/MBAP 帧预览框与帧导出、数据分析 60 秒真实吞吐量 SVG 面积曲线（纯 `createElementNS` DOM，零 `innerHTML`）、设置页四色强调色点选与 Centered Sheet 两步式弹窗、底部全局状态栏与 Toast 轻提示。 |
+| 串口 HAL 4 KiB 缓冲与延迟优化 | 实测 `CH341SER.SYS` 在无 `≥4 ms` 静默的连续高速流下会填满 `ReadFile` 缓冲才返回；原 `16 KiB` 缓冲在 `115200 bps` 下导致约 `1.42 s` 交付延迟并触发终端 `4096 B` 单行截断。将 `src/native/hal/serial.cpp` 的 `kReadBufferBytes` 调整为 `4 KiB` 后，与终端 `MAX_ROW_BYTES = 4096` 完全对齐，`64 KiB` 连续流精确按 `16 × 4096 B` 分块交付，流式延迟降低 4 倍且终端零截断。 |
+| CH340（COM12）9 维度深度硬件测试（76/76 通过） | 1) SetupAPI 正确枚举 `USB-SERIAL CH340 (COM12)`；2) **15 档波特率**（`1200/2400/4800/9600/19200/38400/57600/74880/115200/230400/460800/921600/1000000/1500000/2000000` bps，`8N1`）全部含 `0x00/0x11(XON)/0x13(XOFF)/0x1A/0x7F/0x80/0xFF` 的 29 B 二进制透明回环 100% 逐字节一致且单块交付、0 线路错误；3) **6 种帧格式**（`8N1`/`8E1`/`8O1`/`8N2`/`7E1`/`7O1` @ `115200`）128 B 全部单块无损；4) **防拆包突发**（`9600`/`115200`/`921600`/`1000000` 各 20×15 B）：**80/80 完整单块、`multiChunk=0`、`oneByteChunks=0`**；5) **64 KiB (65,536 B) 持续高速 PRNG 压测**：`115200 bps` `11.27 KiB/s`（`100.16%` 线速）、`921600 bps` `81.54 KiB/s`（`90.60%`）、`1000000 bps` `87.91 KiB/s`（`90.02%`）、`1500000 bps` `120.51 KiB/s`（`82.27%`）均 **65,536/65,536 B 零丢包零误码**（`chunks=16`，`lineErr=0`）；`2000000 bps` 无硬件流控下短包（29 B，`rtt=6.6 ms`）无损，64 KiB 满载全双工受限于 CH340 USB 1.1 片上硬件 FIFO（无 RTS/CTS 时收 65,515/65,536 B）；6) **150 B 中英+Emoji UTF-8 跨块回环**在 `9600`（`[32,32,32,32,22]`）/`115200`/`1000000` 下零损坏；7) **Engine Modbus RTU 硬件实测（`115200 8E1`）**：FC05（`17.17 ms`、`01 05 00 10 FF 00 8D FF`）与 FC06（`15.40 ms`、`01 06 00 20 12 34 85 77`）硬件回显精确匹配；FC03 在途期间原始发送返回 `409 modbus_busy` 且回显请求正确超时不误判；被动解析器准确标出坏 CRC 帧（`crc_error`）且物理串口保持 `running`；8) **`9600 bps` 16 KiB 写入中途 `CancelIoEx` 取消恢复**：`65 ms` 干净中止并返回 `stopping`（`confirmedWritten=0, known=1`），随后立即重开回环正常；9) **并发独占锁与 30 次快速开关压测**：重复打开报 `port_busy`；30 次 `open → 256 B 回环 → close` 全通且进程句柄 `104 → 104`（零泄漏），关闭后独立 `CreateFileW` 立即独占成功。 |
+| 自动化回归、CH340 浏览器联调与 WCAG AA 对比度 | CTest 10/10 通过；`node --test tests/test_web.mjs` 15/15 通过（含 `fmtCount` 整数计数回归修复、Modbus 本地实时 CRC16/TCP 预览、SVG 曲线与错误计数）；独立 Chrome `158.0.8127.108` 官方回归 18/18 通过，0 页面异常、0 外部网络请求、0 CSP 违规；CH340 真机 Chrome 联调 4/4 通过（发现 `COM12` 芯片标签、Hex/UTF-8 实时回环、4 卡统计条与 `Ctrl+K` 过滤、Modbus FC06 真机确认回显匹配、60 秒 SVG 实时曲线及亮/暗主题与强调色截图人工复核无错位）。实测对比度：亮色正文 `≥13.396:1`、辅助字 `≥5.720:1`、主按钮 `5.338:1`、控件/焦点 `≥4.065:1`；暗色正文 `≥11.991:1`、辅助字 `≥5.895:1`、主按钮 `4.995:1`、控件/焦点 `≥4.147:1`；`prefers-reduced-motion: reduce` 过渡时长 `0s`。 |
+
+可运行目录为 `release/EmbeddedDebugTerminal-0.4.0-win64/`，便携包为 `release/EmbeddedDebugTerminal-0.4.0-win64.zip`。
+
 ## 0.3.0 · 串口拆包修复、流式合包与工作台 UI 升级
 
 2026-12-02 在 Windows 11 x64 上按《项目开发流程规范文档》完成后端串口读超时重构、前端全流式通道跨块 UTF-8 解码与短时合包优化、LinkScope 风格三栏工作台 UI 升级、全量自动化回归及真实 CH340（COM12）硬件回环验收。10 套 CTest 全部通过（229 个用例、8253 项检查，0 失败）；`node --test tests/test_web.mjs` 14/14 通过；独立 Google Chrome `158.0.8127.108` 浏览器全链路回归 18/18 通过。

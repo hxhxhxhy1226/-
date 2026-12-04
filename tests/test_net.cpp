@@ -402,6 +402,88 @@ EDT_TEST(rtt_usb_reports_a_lost_session) {
   CHECK(t->shutdown(3000));
 }
 
+EDT_TEST(rtt_segger_banner_stripping_busy_conflict_and_diagnostics) {
+  CHECK(hal::initNetworking());
+  const auto exe = mockCommander();
+  hal::Endpoint ep;
+  std::atomic<bool> cancel{false};
+
+  // 1. Specific Commander diagnostic classification
+  auto noProbe = hal::detail::makeUsbRttTransport(usbRtt("ProbeMissing"), exe);
+  const auto errNoProbe = noProbe->open(cancel, ep);
+  CHECK_EQ(codeOf(errNoProbe), std::string("rtt_connect_failed"));
+  CHECK(errNoProbe->message.find("探针") != std::string::npos);
+
+  auto badChip = hal::detail::makeUsbRttTransport(usbRtt("UnknownChip"), exe);
+  const auto errBadChip = badChip->open(cancel, ep);
+  CHECK_EQ(codeOf(errBadChip), std::string("rtt_connect_failed"));
+  CHECK(errBadChip->message.find("UnknownChip") != std::string::npos);
+
+  auto noPower = hal::detail::makeUsbRttTransport(usbRtt("UnpoweredMCU"), exe);
+  const auto errNoPower = noPower->open(cancel, ep);
+  CHECK_EQ(codeOf(errNoPower), std::string("rtt_connect_failed"));
+  CHECK(errNoPower->message.find("VTref") != std::string::npos);
+
+  // 2. USB SEGGER Telnet banner stripped cleanly + SetRTTAddr forwarded + Go issued
+  TestSink usbSink;
+  project::JLinkRttSettings bannerCfg = usbRtt("BannerMCU");
+  bannerCfg.rttAddress = "0x20000400";
+  auto usbT = hal::detail::makeUsbRttTransport(bannerCfg, exe);
+  openOk(*usbT);
+  usbT->start(&usbSink);
+  const std::string pidBytes = usbSink.waitText(0, sizeof(DWORD));
+  CHECK_EQ(pidBytes.size(), sizeof(DWORD));
+  const std::string payload("RTT-OK\r\n");
+  CHECK(!usbT->write(0, bytesOf(payload), payload.size()).error);
+  CHECK_EQ(usbSink.waitText(0, sizeof(DWORD) + payload.size()).substr(sizeof(DWORD)), payload);
+  usbT->requestStop();
+  CHECK(usbT->shutdown(3000));
+
+  // 3. Bridge mode: chunked SEGGER banner stripped + Telnet ConfigStr sent when rttAddress set
+  Raw bridgeSrv = tcpListen();
+  CHECK(bridgeSrv.valid());
+  project::JLinkRttSettings bridgeCfg;
+  bridgeCfg.mode = "bridge";
+  bridgeCfg.host = "127.0.0.1";
+  bridgeCfg.port = localPortOf(bridgeSrv.s);
+  bridgeCfg.rttAddress = "0x24000000 0x80000";
+  bridgeCfg.connectTimeoutMs = 3000;
+  TestSink bridgeSink;
+  auto bridgeT = hal::makeJLinkRttTransport(bridgeCfg);
+  openOk(*bridgeT);
+  Raw bridgePeer = acceptOne(bridgeSrv.s);
+  CHECK(bridgePeer.valid());
+  bridgeT->start(&bridgeSink);
+  CHECK(sendText(bridgePeer.s, "SEGGER J-Link V8.74 - Real time terminal output\r\nJ-Link OB\r\n"));
+  sleepMs(15);
+  CHECK(sendText(bridgePeer.s, "Process: JLink.exe\r\n\r\nMCU_BOOT_READY\r\n"));
+  CHECK_EQ(bridgeSink.waitText(0, 16), std::string("MCU_BOOT_READY\r\n"));
+  const std::string expectedCfg = "$$SEGGER_TELNET_ConfigStr=SetRTTSearchRanges;0x24000000 0x80000$$";
+  CHECK_EQ(recvText(bridgePeer.s, expectedCfg.size()), expectedCfg);
+  bridgeT->requestStop();
+  CHECK(bridgeT->shutdown(3000));
+
+  // 4. Bridge mode: SEGGER "ERROR: Connection refused - There already is an active connection." -> rtt_busy
+  Raw busySrv = tcpListen();
+  CHECK(busySrv.valid());
+  bridgeCfg.port = localPortOf(busySrv.s);
+  bridgeCfg.rttAddress.clear();
+  TestSink busySink;
+  auto busyT = hal::makeJLinkRttTransport(bridgeCfg);
+  openOk(*busyT);
+  Raw busyPeer = acceptOne(busySrv.s);
+  CHECK(busyPeer.valid());
+  busyT->start(&busySink);
+  CHECK(sendText(busyPeer.s, "ERROR: Connection refused - There already is an active connection.\r\n"));
+  busyPeer.close();
+  const auto busyStopped = busySink.waitKind("stopped", 1);
+  CHECK_EQ(busyStopped.size(), size_t{1});
+  CHECK(!busyStopped[0].orderly);
+  CHECK_EQ(busyStopped[0].error.code, std::string("rtt_busy"));
+  CHECK(busySink.of("rx").empty());
+  CHECK(busyT->shutdown(3000));
+}
+
 // --------------------------------------------------------------- tcpServer ----
 
 EDT_TEST(tcp_server_tags_data_by_peer_and_writes_to_one_peer) {

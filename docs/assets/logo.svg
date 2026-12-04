@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LinkScope Icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2ea8ff"/>
+      <stop offset="48%" stop-color="#0b66e4"/>
+      <stop offset="100%" stop-color="#073b96"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#081d3f" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#051229" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#5eead4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer App Squircle -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="7" y="7" width="114" height="114" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.26" stroke-width="2"/>
+
+  <!-- 8 Hardware IC Pins (UART / SWD / RTT / Bus) -->
+  <g stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" opacity="0.94">
+    <!-- Top pins -->
+    <line x1="49" y1="18" x2="49" y2="30"/>
+    <line x1="79" y1="18" x2="79" y2="30"/>
+    <!-- Bottom pins -->
+    <line x1="49" y1="98" x2="49" y2="110"/>
+    <line x1="79" y1="98" x2="79" y2="110"/>
+    <!-- Left pins -->
+    <line x1="18" y1="49" x2="30" y2="49"/>
+    <line x1="18" y1="79" x2="30" y2="79"/>
+    <!-- Right pins -->
+    <line x1="98" y1="49" x2="110" y2="49"/>
+    <line x1="98" y1="79" x2="110" y2="79"/>
+  </g>
+
+  <!-- MCU Package & Scope Screen -->
+  <rect x="30" y="30" width="68" height="68" rx="15" fill="url(#screen)" stroke="#ffffff" stroke-width="4.5"/>
+
+  <!-- Subtle Scope Grid -->
+  <g stroke="#60a5fa" stroke-opacity="0.2" stroke-width="1.2">
+    <line x1="34" y1="64" x2="94" y2="64"/>
+    <line x1="64" y1="34" x2="64" y2="94"/>
+  </g>
+
+  <!-- IC Pin-1 Orientation Dot -->
+  <circle cx="42" cy="42" r="3.4" fill="#7dd3fc"/>
+
+  <!-- Live Signal Pulse Waveform (Link + Scope) -->
+  <path d="M40 67 H51 L58.5 46 L69.5 82 L77 67 H88"
+        fill="none" stroke="url(#wave)" stroke-width="5.2"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="40" cy="67" r="3.2" fill="#7dd3fc"/>
+  <circle cx="88" cy="67" r="3.2" fill="#5eead4"/>
+</svg>

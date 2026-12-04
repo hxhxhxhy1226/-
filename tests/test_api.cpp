@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -516,9 +518,57 @@ std::string channelBody(const std::string& rev, const char* extraKey = nullptr) 
   return j.dump();
 }
 
+struct HttpLinesProbe {
+  std::atomic<int> calls{0};
+  std::atomic<bool> dtr{true}, rts{true}, throwDtr{false};
+  std::atomic<int> rtsFailure{0};  // 1: io_error, 2: device_lost
+};
+
+// A serial HAL substitute: every HTTP open/line operation below stays in memory.
+class HttpLinesTransport final : public hal::Transport {
+ public:
+  HttpLinesTransport(std::shared_ptr<HttpLinesProbe> probe, bool hardware)
+      : probe_(std::move(probe)), hardware_(hardware) {}
+  std::optional<hal::Error> open(const std::atomic<bool>& cancel, hal::Endpoint& ep) override {
+    if (cancel) return hal::Error{"cancelled", "测试打开已取消"};
+    ep = hal::Endpoint{};
+    probe_->dtr = true;
+    probe_->rts = !hardware_;
+    return std::nullopt;
+  }
+  void start(hal::Sink*) override {}
+  hal::WriteResult write(uint64_t, const uint8_t*, size_t len) override {
+    hal::WriteResult result;
+    result.bytesWritten = len;
+    return result;
+  }
+  std::optional<hal::Error> setModemLines(std::optional<bool> dtr, std::optional<bool> rts) override {
+    if (rts.has_value() && hardware_)
+      return hal::Error{"unsupported_settings", "硬件流控不允许手动 RTS"};
+    ++probe_->calls;
+    if (dtr.has_value()) {
+      probe_->dtr = *dtr;
+      if (probe_->throwDtr) throw std::runtime_error("DTR changed before failure");
+    }
+    if (rts.has_value()) {
+      probe_->rts = *rts;
+      if (probe_->rtsFailure == 1) return hal::Error{"io_error", "测试 RTS 控制失败，结果未知"};
+      if (probe_->rtsFailure == 2) return hal::Error{"device_lost", "测试串口已断开"};
+    }
+    return std::nullopt;
+  }
+  void requestStop() override {}
+  bool shutdown(int) override { return true; }
+
+ private:
+  std::shared_ptr<HttpLinesProbe> probe_;
+  bool hardware_;
+};
+
 struct Setup {
   events::Limits eventLimits;
   auth::Limits authLimits;
+  engine::TransportFactory transportFactory;  // default: real network HAL; line tests inject a mock
   int heartbeatMs = 200;
   std::wstring root = webRoot();
 };
@@ -529,6 +579,7 @@ class Server {
   explicit Server(Setup s = Setup()) : root(s.root) {
     engine::Options o;
     o.eventLimits = s.eventLimits;
+    o.transportFactory = s.transportFactory;
     eng = std::make_unique<engine::Engine>(o);
     sess = std::make_unique<auth::SessionManager>(s.authLimits);
     edt::server::ServerOptions so;
@@ -646,6 +697,7 @@ EDT_TEST(http_exchange_is_single_use_and_authenticates_snapshot) {
   CHECK(str(field(snap, "instanceId")) == s.eng->instanceId());
   CHECK_EQ(str(field(snap, "eventId")), std::string("0"));
   CHECK_EQ(str(field(snap, "projectRevision")), std::string("1"));
+  CHECK_EQ(str(field(snap, "projectGeneration")), std::string("0"));
   CHECK(field(snap, "savedRevision").is_null());
   CHECK(field(snap, "dirty") == false);
   CHECK(field(snap, "channels").is_array() && field(snap, "channels").empty());
@@ -1043,6 +1095,149 @@ EDT_TEST(http_sse_tickets_expire_and_shutdown_delivers_control_event) {
   CHECK(stream.waitFor("event: shutdown\n", 2000) != kNpos);
   CHECK(stream.waitEnd(1000));
   checkError(s.request("POST", "/api/v1/channels", channelBody("1")), 409, "shutting_down");
+}
+
+EDT_TEST(http_modem_lines_validation_and_v070_capabilities) {
+  Server s;
+  s.login();
+  const Json snap0 = s.snapshot();
+  CHECK(field(field(snap0, "capabilities"), "loopSend") == true);
+  CHECK(field(field(snap0, "capabilities"), "waveform") == true);
+
+  // Create TCP server channel (non-serial) and serial channel (stopped).
+  CHECK_EQ(s.request("POST", "/api/v1/channels", channelBody("1")).status, 201);
+  const std::string tcpId = str(field(s.snapshot(), "channels").at(0).at("id"));
+  const std::string serialReq = R"({"displayName":"serial lines","type":"serial","settings":{"portName":"COM9999","baudRate":115200,"dataBits":8,"parity":"none","stopBits":1,"flowControl":"none"},"expectedRevision":"2"})";
+  CHECK_EQ(s.request("POST", "/api/v1/channels", serialReq).status, 201);
+  const std::string serId = str(field(s.snapshot(), "channels").at(1).at("id"));
+
+  // Auth, Origin, unknown fields, empty body, wrong types, non-serial 501, stopped 409.
+  checkError(s.request("POST", "/api/v1/channels/" + serId + "/lines", R"({"dtr":true})", false),
+             401, "unauthorized", {s.token});
+  checkError(s.request("POST", "/api/v1/channels/ch-missing/lines", R"({"dtr":true})"),
+             404, "not_found");
+  checkError(s.request("POST", "/api/v1/channels/" + serId + "/lines", R"({})"),
+             400, "invalid_request");
+  checkError(s.request("POST", "/api/v1/channels/" + serId + "/lines", R"({"dtr":1})"),
+             400, "invalid_request");
+  checkError(s.request("POST", "/api/v1/channels/" + serId + "/lines", R"({"dtr":true,"extra":false})"),
+             400, "invalid_request");
+  checkError(s.request("POST", "/api/v1/channels/" + tcpId + "/lines", R"({"dtr":false})"),
+             501, "unsupported");
+  checkError(s.request("POST", "/api/v1/channels/" + serId + "/lines", R"({"dtr":false})"),
+             409, "invalid_state");
+  const std::string linesPath = "/api/v1/channels/" + serId + "/lines";
+  checkError(s.request("POST", linesPath, R"({"dtr":true})", true, false),
+             403, "forbidden_origin");
+  checkError(s.raw("POST", linesPath, {"Host: localhost:" + std::to_string(s.port),
+      "Origin: " + s.origin, "Authorization: Bearer " + s.token, "Content-Type: application/json"},
+      R"({"dtr":true})"), 403, "forbidden_host");
+  checkError(s.raw("POST", linesPath, {"Host: " + s.host, "Origin: https://example.test",
+      "Authorization: Bearer " + s.token, "Content-Type: application/json"}, R"({"dtr":true})"),
+      403, "forbidden_origin");
+  for (const char* body : {"[]", R"({"dtr":null})", R"({"rts":null})", R"({"rts":"false"})",
+                           R"({"rts":0})", R"({"dtr":false,"rts":1})"})
+    checkError(s.request("POST", linesPath, body), 400, "invalid_request");
+
+  // PUT /api/v1/projects/settings accepts multiSend and emits project.updated.
+  const Resp msOk = s.request("PUT", "/api/v1/projects/settings",
+      R"({"expectedRevision":"3","multiSend":{"hexMode":true,"appendNewline":false,"appendChecksum":true,"numpadShortcut":true,"periodMs":500,"activePage":0,"pages":[[{"enabled":true,"name":"指令0","data":"AA 55 C9 01 01"}]]}})");
+  CHECK_EQ(msOk.status, 200);
+  const Json snapAfter = s.snapshot();
+  CHECK_EQ(str(field(snapAfter, "projectRevision")), std::string("4"));
+  CHECK_EQ(str(field(snapAfter, "projectGeneration")), std::string("0"));
+  CHECK_EQ(snapAfter.at("project").at("multiSend").at("periodMs"), Json(500));
+  CHECK_EQ(snapAfter.at("project").at("multiSend").at("pages").at(0).at(0).at("name"), Json("指令0"));
+}
+
+EDT_TEST(http_modem_lines_mock_success_partial_unknown_failure_and_hardware_combined_gate) {
+  auto probe = std::make_shared<HttpLinesProbe>();
+  Setup setup;
+  setup.transportFactory = [probe](const project::Channel& ch, std::atomic<uint64_t>*) {
+    const auto& serial = std::get<project::SerialSettings>(ch.settings);
+    return std::make_unique<HttpLinesTransport>(probe, serial.flowControl == project::FlowControl::Hardware);
+  };
+  Server s(setup);
+  s.login();
+  const auto addSerial = [&](const char* flow) {
+    const Json request{{"displayName", "HTTP serial mock"}, {"type", "serial"},
+        {"settings", {{"portName", "COM1"}, {"baudRate", 115200}, {"dataBits", 8},
+                      {"parity", "none"}, {"stopBits", 1}, {"flowControl", flow}}},
+        {"expectedRevision", s.snapshot().at("projectRevision")}};
+    const Resp created = s.request("POST", "/api/v1/channels", request.dump());
+    CHECK_EQ(created.status, 201);
+    return parseJson(created.body).at("channel").at("id").get<std::string>();
+  };
+  const std::string id = addSerial("none");
+  const std::string path = "/api/v1/channels/" + id;
+  CHECK_EQ(s.waitOperation(s.request("POST", path + "/open")).at("state"), Json("succeeded"));
+  Stream stream(s.port, "Host: " + s.host, s.ticket(s.snapshot().at("eventId").get<std::string>()));
+  CHECK(stream.open() && stream.waitFor(kReady, 2000) != kNpos);
+  const Json both = s.waitOperation(s.request("POST", path + "/lines", R"({"dtr":false,"rts":false})"));
+  CHECK_EQ(both.at("kind"), Json("serialLines"));
+  CHECK_EQ(both.at("state"), Json("succeeded"));
+  CHECK(both.at("bytesWritten").is_null());
+  CHECK_EQ(both.at("result").at("modemLines"),
+           (Json{{"dtr", false}, {"rts", false}, {"rtsControllable", true}}));
+  CHECK_EQ(s.snapshot().at("channels").at(0).at("modemLines"), both.at("result").at("modemLines"));
+  CHECK_EQ(s.waitOperation(s.request("POST", path + "/lines", R"({"rts":true})")).at("state"), Json("succeeded"));
+
+  probe->rtsFailure = 1;
+  const Json partial = s.waitOperation(s.request("POST", path + "/lines", R"({"dtr":true,"rts":false})"));
+  CHECK_EQ(partial.at("state"), Json("failed"));
+  CHECK_EQ(partial.at("error").at("code"), Json("io_error"));
+  CHECK(partial.at("bytesWritten").is_null());
+  CHECK(partial.at("result").is_null());
+  CHECK_EQ(s.snapshot().at("channels").at(0).at("state"), Json("running"));
+  CHECK_EQ(s.snapshot().at("channels").at(0).at("modemLines"),
+           (Json{{"dtr", true}, {"rts", nullptr}, {"rtsControllable", true}}));
+  CHECK_EQ(probe->dtr.load(), true);
+  CHECK_EQ(probe->rts.load(), false);
+  CHECK_EQ(probe->calls.load(), 5);  // two combined jobs + one single; no retries
+  CHECK(stream.waitFor("\"type\":\"channel.lines\"", 2000) != kNpos);
+  CHECK(stream.waitFor("\"rts\":null", 2000) != kNpos);
+  probe->rtsFailure = 0;
+  CHECK_EQ(s.waitOperation(s.request("POST", path + "/lines", R"({"rts":true})")).at("state"), Json("succeeded"));
+  probe->throwDtr = true;
+  const Json uncertain = s.waitOperation(s.request("POST", path + "/lines", R"({"dtr":false})"));
+  CHECK_EQ(uncertain.at("state"), Json("failed"));
+  CHECK_EQ(uncertain.at("error").at("code"), Json("io_error"));
+  CHECK(uncertain.at("result").is_null());
+  CHECK(uncertain.at("bytesWritten").is_null());
+  CHECK_EQ(s.snapshot().at("channels").at(0).at("modemLines"),
+           (Json{{"dtr", nullptr}, {"rts", true}, {"rtsControllable", true}}));
+  CHECK_EQ(probe->dtr.load(), false);
+  probe->throwDtr = false;
+  CHECK_EQ(s.waitOperation(s.request("POST", path + "/lines", R"({"dtr":true})")).at("state"), Json("succeeded"));
+  probe->rtsFailure = 2;
+  const Json lost = s.waitOperation(s.request("POST", path + "/lines", R"({"rts":false})"));
+  CHECK_EQ(lost.at("state"), Json("failed"));
+  CHECK_EQ(lost.at("error").at("code"), Json("device_lost"));
+  CHECK(lost.at("result").is_null());
+  CHECK(lost.at("bytesWritten").is_null());
+  CHECK_EQ(s.snapshot().at("channels").at(0).at("state"), Json("error"));
+  CHECK(s.snapshot().at("channels").at(0).at("modemLines").is_null());
+  checkError(s.request("POST", path + "/lines", R"({"dtr":true})"), 409, "invalid_state");
+  CHECK_EQ(s.waitOperation(s.request("POST", path + "/close")).at("state"), Json("succeeded"));
+  stream.close();
+
+  probe->rtsFailure = 0;
+  const std::string hardwareId = addSerial("hardware");
+  const std::string hardwarePath = "/api/v1/channels/" + hardwareId;
+  CHECK_EQ(s.waitOperation(s.request("POST", hardwarePath + "/open")).at("state"), Json("succeeded"));
+  const int before = probe->calls.load();
+  const Json blocked = checkError(s.request("POST", hardwarePath + "/lines", R"({"dtr":false,"rts":false})"),
+                                  400, "invalid_field");
+  CHECK_EQ(blocked.at("field"), Json("rts"));
+  CHECK_EQ(probe->calls.load(), before);
+  CHECK_EQ(probe->dtr.load(), true);
+  CHECK_EQ(s.snapshot().at("channels").at(1).at("modemLines"),
+           (Json{{"dtr", true}, {"rts", false}, {"rtsControllable", false}}));
+  const Json dtr = s.waitOperation(s.request("POST", hardwarePath + "/lines", R"({"dtr":false})"));
+  CHECK_EQ(dtr.at("state"), Json("succeeded"));
+  CHECK_EQ(dtr.at("result").at("modemLines"),
+           (Json{{"dtr", false}, {"rts", false}, {"rtsControllable", false}}));
+  CHECK_EQ(s.waitOperation(s.request("POST", hardwarePath + "/close")).at("state"), Json("succeeded"));
 }
 
 EDT_TEST_MAIN()

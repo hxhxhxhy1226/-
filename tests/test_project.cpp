@@ -558,6 +558,11 @@ EDT_TEST(rtt_modes_validate_fields_and_keep_only_the_selected_transport_settings
     expectCase(base, usb + "serialNumber", sn, usbPath + "serialNumber");
   EXPECT_PATH(with(base, usb + "serialNumber", 12345), usbPath + "serialNumber");
   EXPECT_VALID(with(base, usb + "serialNumber", "4294967295"));
+  for (const char* addr : {"", "20000400", "0x", "0x123456789", "0x20000000 0x0", "0x20000000  0x100", "0x20000400;g"})
+    expectCase(base, usb + "rttAddress", addr, usbPath + "rttAddress");
+  EXPECT_VALID(with(base, usb + "rttAddress", "0x20000400"));
+  EXPECT_VALID(with(base, usb + "rttAddress", "0x24000000 0x80000"));
+  EXPECT_VALID(with(base, bridge + "rttAddress", "0x20000400"));
   EXPECT_PATH(with(base, bridge + "host", "http://localhost"), bridgePath + "host");
   EXPECT_PATH(with(base, bridge + "port", 0), bridgePath + "port");
   EXPECT_PATH(with(base, bridge + "connectTimeoutMs", 60001), bridgePath + "connectTimeoutMs");
@@ -804,7 +809,7 @@ EDT_TEST(apply_settings_update) {
     const auto err = applySettingsUpdate(J(body), p);
     return err ? err->message : std::string("<valid>");
   };
-  CHECK_EQ(updateMessage("{}"), "至少需要 projectName、presets、filters、parsers、uiState 中的一项");
+  CHECK_EQ(updateMessage("{}"), "至少需要 projectName、presets、filters、parsers、multiSend、uiState 中的一项");
   CHECK_EQ(updateMessage("[]"), "请求体应为 JSON 对象");
   CHECK_EQ(updateMessage(failing[5].body), "ID “f” 重复");
   CHECK_EQ(updateMessage(failing[2].body), "通道 “ch-gone” 不存在");
@@ -1321,6 +1326,155 @@ EDT_TEST(file_save_failures_keep_old_file) {
   EXPECT_OK(saveProjectFile(target, p));
   CHECK_EQ(loaded(target), full().dump());
   CHECK_EQ(dir.names(), std::string("held.json, readonly.json, target.json"));
+}
+
+EDT_TEST(multisend_roundtrip_validation_and_v1_compatibility) {
+  // 1. Legacy v1 documents without multiSend remain 100% byte-identical on round-trip.
+  Project minimal;
+  CHECK(!parseProject(J(kMinimalDoc), minimal));
+  CHECK(minimal.multiSend.empty());
+  CHECK(!toJson(minimal).contains("multiSend"));
+  CHECK_EQ(toJson(minimal).dump(2), std::string(kMinimalDoc));
+
+  Project legacyFull;
+  CHECK(!parseProject(full(), legacyFull));
+  CHECK(legacyFull.multiSend.empty());
+  CHECK(!toJson(legacyFull).contains("multiSend"));
+  CHECK_EQ(toJson(legacyFull).dump(), full().dump());
+
+  // 2. Valid multiSend via applySettingsUpdate, parseProject, and atomic file save/load.
+  const Json msPatch = J(R"({
+    "expectedRevision": "1",
+    "multiSend": {
+      "hexMode": true,
+      "appendNewline": true,
+      "appendChecksum": true,
+      "numpadShortcut": false,
+      "periodMs": 250,
+      "activePage": 1,
+      "pages": [
+        [
+          {"enabled": true, "name": "查状态", "data": "AA 55 C9 01 01"},
+          {"enabled": false, "name": "切模式", "data": "AA 55 C5 01 01"}
+        ],
+        [
+          {"enabled": true, "name": "写参数", "data": "AA 55 C3 04 63 84 00 00"}
+        ]
+      ]
+    }
+  })");
+  Project p = legacyFull;
+  CHECK(!applySettingsUpdate(msPatch, p));
+  CHECK(!p.multiSend.empty());
+  CHECK_EQ(p.multiSend.periodMs, uint32_t{250});
+  CHECK_EQ(p.multiSend.activePage, uint32_t{1});
+  CHECK_EQ(p.multiSend.pages.size(), size_t{2});
+  CHECK_EQ(p.multiSend.pages[0].size(), size_t{2});
+  CHECK_EQ(p.multiSend.pages[0][0].name, std::string("查状态"));
+  CHECK_EQ(p.multiSend.pages[0][0].data, std::string("AA 55 C9 01 01"));
+
+  const Json serialized = toJson(p);
+  CHECK(serialized.contains("multiSend"));
+  Project reparsed;
+  CHECK(!parseProject(serialized, reparsed));
+  CHECK_EQ(toJson(reparsed).dump(), serialized.dump());
+
+  TempDir dir;
+  const std::wstring msFile = dir.file(L"multisend.json");
+  EXPECT_OK(saveProjectFile(msFile, p));
+  CHECK_EQ(loaded(msFile), serialized.dump());
+
+  // Clearing multiSend (null or empty pages) omits "multiSend" again for clean compatibility.
+  CHECK(!applySettingsUpdate(J(R"({"multiSend": null})"), p));
+  CHECK(p.multiSend.empty());
+  CHECK(!toJson(p).contains("multiSend"));
+  CHECK_EQ(toJson(p).dump(), full().dump());
+
+  // 3. Boundary and invalid field checks.
+  const auto badPath = [&](const Json& patch) {
+    Project copy = legacyFull;
+    const auto err = applySettingsUpdate(patch, copy);
+    return err ? err->path : std::string("<valid>");
+  };
+  CHECK_EQ(badPath(J(R"({"multiSend": []})")), std::string("multiSend"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"unknownKey": 1}})")), std::string("multiSend.unknownKey"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"periodMs": 9}})")), std::string("multiSend.periodMs"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"periodMs": 3600001}})")), std::string("multiSend.periodMs"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"hexMode": "yes"}})")), std::string("multiSend.hexMode"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"pages": [[]]}})")), std::string("multiSend.pages[0]"));
+  CHECK_EQ(badPath(J(R"({"multiSend": {"activePage": 1, "pages": [[{"data": "AA"}]]}})")),
+           std::string("multiSend.activePage"));
+
+  Json elevenSlots = Json::array();
+  for (int i = 0; i < 11; ++i) elevenSlots.push_back(Json{{"data", "01"}});
+  CHECK_EQ(badPath(Json{{"multiSend", {{"pages", Json::array({elevenSlots})}}}}),
+           std::string("multiSend.pages[0]"));
+
+  Json twentyOnePages = Json::array();
+  for (int i = 0; i < 21; ++i) twentyOnePages.push_back(Json::array({Json{{"data", "01"}}}));
+  CHECK_EQ(badPath(Json{{"multiSend", {{"pages", twentyOnePages}}}}),
+           std::string("multiSend.pages"));
+
+  CHECK_EQ(badPath(Json{{"multiSend", {{"pages", Json::array({Json::array({Json{{"name", std::string(101, 'a')}}})})}}}}),
+           std::string("multiSend.pages[0][0].name"));
+  CHECK_EQ(badPath(Json{{"multiSend", {{"pages", Json::array({Json::array({Json{{"data", std::string(65537, 'A')}}})})}}}}),
+           std::string("multiSend.pages[0][0].data"));
+}
+
+EDT_TEST(multisend_strict_types_unicode_bounds_and_empty_model_save) {
+  Project base;
+  CHECK(!parseProject(J(kMinimalDoc), base));
+  const auto bad = [&](const Json& config) {
+    Project copy = base;
+    const auto err = applySettingsUpdate(Json{{"multiSend", config}}, copy);
+    CHECK_EQ(toJson(copy).dump(), toJson(base).dump());
+    return err ? err->path : std::string("<valid>");
+  };
+  for (const char* key : {"hexMode", "appendNewline", "appendChecksum", "numpadShortcut", "periodMs", "activePage", "pages"})
+    CHECK_EQ(bad(Json{{key, nullptr}}), std::string("multiSend.") + key);
+  for (const char* key : {"enabled", "name", "data"})
+    CHECK_EQ(bad(Json{{"pages", Json::array({Json::array({Json{{key, nullptr}}})})}}), std::string("multiSend.pages[0][0].") + key);
+  CHECK_EQ(bad(J(R"({"pages":[[{"extra":true}]]})")), std::string("multiSend.pages[0][0].extra"));
+  for (const char* value : {"1000.0", "\"1000\"", "true", "18446744073709551615"})
+    CHECK_EQ(bad(J((std::string("{\"periodMs\":") + value + "}").c_str())), std::string("multiSend.periodMs"));
+  CHECK_EQ(bad(J(R"({"activePage":19})")), std::string("multiSend.activePage"));
+  CHECK_EQ(bad(J(R"({"activePage":1,"pages":[]})")), std::string("multiSend.activePage"));
+  CHECK_EQ(bad(J(R"({"hexMode":false,"pages":[]})")), std::string("multiSend.hexMode"));
+  CHECK_EQ(bad(J(R"({"periodMs":500,"pages":[]})")), std::string("multiSend.periodMs"));
+  CHECK(!applySettingsUpdate(J(R"({"multiSend":{"pages":[]}})"), base));
+  CHECK(base.multiSend.empty());
+
+  const auto config = [](const std::string& name, const std::string& data) {
+    return Json{{"pages", Json::array({Json::array({Json{{"enabled", true}, {"name", name}, {"data", data}}})})}};
+  };
+  std::string astral;
+  for (int i = 0; i < 100; ++i) astral += "😀";
+  Project good = base;
+  CHECK(!applySettingsUpdate(Json{{"multiSend", config(astral, std::string(65536, 'A'))}}, good));
+  CHECK_EQ(bad(config(astral + "😀", "")), std::string("multiSend.pages[0][0].name"));
+  std::string chinese;
+  for (int i = 0; i < 21845; ++i) chinese += "中"; // 65535 UTF-8 bytes
+  CHECK(!applySettingsUpdate(Json{{"multiSend", config("", chinese + "A")}}, good));
+  CHECK_EQ(bad(config("", chinese + "AA")), std::string("multiSend.pages[0][0].data"));
+  CHECK_EQ(bad(config(std::string("\xC0\xAF", 2), "")), std::string("multiSend.pages[0][0].name"));
+  CHECK_EQ(bad(config("", std::string("\xED\xA0\x80", 3))), std::string("multiSend.pages[0][0].data"));
+
+  TempDir dir;
+  const auto path = dir.file(L"held.json"), fresh = dir.file(L"fresh.json");
+  EXPECT_OK(saveProjectFile(path, base));
+  const std::string original = readRaw(path);
+  for (int mode = 0; mode < 4; ++mode) {
+    Project invalid = base;
+    if (mode == 0) invalid.multiSend.hexMode = false;
+    if (mode == 1) invalid.multiSend.periodMs = 9;
+    if (mode == 2) invalid.multiSend.activePage = 1;
+    if (mode == 3) invalid.multiSend.pages = {std::vector<MultiSendItem>(11)};
+    CHECK(validate(invalid));
+    EXPECT_CODE(saveProjectFile(path, invalid), "invalid_project");
+    EXPECT_CODE(saveProjectFile(fresh, invalid), "invalid_project");
+    CHECK_EQ(readRaw(path), original);
+    CHECK_EQ(dir.names(), std::string("held.json"));
+  }
 }
 
 EDT_TEST_MAIN()

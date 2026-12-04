@@ -1,39 +1,57 @@
-// labels.js: page wording (docs/API.md §10 status table, §13). Every status is shown as
-// an icon plus text; the icon is decorative (aria-hidden) and never the only cue.
+// labels.js: page wording & crisp vector icon shapes (docs/API.md §10 status table, §13).
+// Every status is shown as an icon plus text; icons are decorative (aria-hidden) and
+// never the sole visual cue.
 
-export const STATE_TEXT = { stopped: '已停止', opening: '正在打开', running: '运行中', error: '错误', closing: '正在关闭' };
-export const STATE_ICON = { stopped: '○', opening: '◔', running: '●', error: '⚠︎', closing: '◕' };
+export const STATE_TEXT = { stopped: '未连接', opening: '正在连接', running: '已连接', error: '连接异常', closing: '正在断开' };
+export const STATE_ICON = { stopped: '○', opening: '◔', running: '●', error: '!', closing: '◕' };
 export const TYPE_TEXT = { serial: '串口', jlinkRtt: 'J-Link RTT', tcpClient: 'TCP 客户端', tcpServer: 'TCP 服务器', udp: 'UDP' };
 export const TYPE_DESC = {
-  serial: 'UART / RS232 / RS485 物理串口',
-  jlinkRtt: 'SEGGER RTT 通道 0（USB 直连或已有服务）',
-  tcpClient: '主动连接远程 TCP 设备或服务端',
-  tcpServer: '本机监听端口，支持多对端独立收发',
-  udp: '无连接数据报，严格保留报文边界与来源',
+  serial: 'UART / RS485 物理串口',
+  jlinkRtt: '调试器实时传输 · 通道 0',
+  tcpClient: '主动连接远程服务器',
+  tcpServer: '本机监听多客户端连接',
+  udp: '无连接数据报 · 保留边界',
 };
+
+// Exact LinkScope / Lucide 24x24 vector icon geometries
 export const TYPE_ICON_SHAPES = {
   serial: [
-    ['rect', { x: 3, y: 7, width: 18, height: 10, rx: 2 }],
+    ['rect', { x: 3, y: 7, width: 18, height: 10, rx: 2.5 }],
     ['path', { d: 'M7 11h.01M11 11h.01M15 11h.01M7 14h10' }],
   ],
   jlinkRtt: [
-    ['rect', { x: 5, y: 5, width: 14, height: 14, rx: 2 }],
+    ['rect', { x: 5, y: 5, width: 14, height: 14, rx: 3 }],
     ['path', { d: 'M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3' }],
-    ['path', { d: 'M9.5 15v-4l3 2.5L15 11v4' }],
   ],
   tcpClient: [
-    ['rect', { x: 2, y: 8, width: 13, height: 8, rx: 2 }],
-    ['path', { d: 'M15 12h7M19 9l3 3-3 3' }],
+    ['rect', { x: 2, y: 9, width: 14, height: 9, rx: 2.5 }],
+    ['path', { d: 'M16 12h3l3-3v6h-3' }],
   ],
   tcpServer: [
-    ['rect', { x: 9, y: 4, width: 13, height: 10, rx: 2 }],
-    ['path', { d: 'M9 9H2M5 6L2 9l3 3M13 18h6M16 14v4' }],
+    ['rect', { x: 8, y: 2, width: 14, height: 11, rx: 2.5 }],
+    ['path', { d: 'M8 8H5l-3 3V5h3' }],
   ],
   udp: [
-    ['circle', { cx: 12, cy: 12, r: 9 }],
-    ['path', { d: 'M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18' }],
+    ['circle', { cx: 12, cy: 12, r: 9.5 }],
+    ['path', { d: 'M2.5 12h19M12 2.5a15 15 0 0 1 0 19M12 2.5a15 15 0 0 0 0 19' }],
   ],
 };
+
+export const UI_ICON_SHAPES = {
+  arrowDown: [['path', { d: 'M12 5v14M19 12l-7 7-7-7' }]],
+  arrowUp: [['path', { d: 'M12 19V5M5 12l7-7 7 7' }]],
+  diamond: [['path', { d: 'M12 3l9 9-9 9-9-9 9-9z' }]],
+  power: [
+    ['path', { d: 'M18.36 6.64a9 9 0 1 1-12.72 0' }],
+    ['line', { x1: 12, y1: 2, x2: 12, y2: 12 }],
+  ],
+  pause: [
+    ['rect', { x: 6, y: 4, width: 4, height: 16, rx: 1 }],
+    ['rect', { x: 14, y: 4, width: 4, height: 16, rx: 1 }],
+  ],
+  play: [['polygon', { points: '6 4 20 12 6 20 6 4' }]],
+};
+
 export const PARITY_TEXT = { none: '无校验', odd: '奇校验', even: '偶校验', mark: '标记', space: '空格' };
 export const FLOW_TEXT = { none: '无流控', hardware: 'RTS/CTS', software: 'XON/XOFF' };
 
@@ -53,7 +71,7 @@ export const DISABLED = {
 // modbus.frame status -> [text, icon, tone]
 export const FRAME_STATUS = {
   ok: ['已解析', '✓', 'good'],
-  matched: ['已匹配', '✓', 'good'],
+  matched: ['正常应答', '✓', 'good'],
   unmatched: ['未匹配', '≠', 'warn'],
   late: ['迟到应答', '!', 'warn'],
   duplicate: ['重复应答', '!', 'warn'],
@@ -84,9 +102,12 @@ export const LINE_ERROR_TEXT = {
 export const NEXT_STEP = {
   port_busy: '端口被其他程序占用：关闭占用它的程序，再关闭后重新打开。',
   port_not_found: '找不到该端口：检查连接，点“刷新串口”后编辑通道。',
-  device_lost: '设备已拔出：重新插入后，关闭再打开。',
+  device_lost: '设备已断开：检查连接线与目标板供电，关闭后重新打开。',
   access_denied: '没有访问权限：确认端口未被占用后重试。',
   unsupported_settings: '驱动不支持该参数：编辑通道换用其他参数。',
+  jlink_not_found: '请安装 SEGGER J-Link 软件包，或切换为“接入已有 RTT 服务”。',
+  rtt_connect_failed: '请核对 J-Link USB 连接、目标供电（VTref）、芯片型号及 SWD/JTAG 接口。',
+  rtt_busy: '已有其他 RTT 客户端连接此端口：先关闭 J-Link RTT Viewer 等占用程序，再关闭重试。',
   host_not_found: '找不到主机：检查主机名或 IP。',
   connect_timeout: '连接超时：确认设备在线、端口正确。',
   connection_refused: '连接被拒绝：确认对方端口正在监听。',
@@ -98,9 +119,9 @@ export const NEXT_STEP = {
 };
 
 export const UNSUPPORTED_CAPS = [
-  ['broadcast', '广播'], ['slaveSimulation', '从站模拟'], ['loopSend', '循环发送'],
+  ['broadcast', '广播'], ['slaveSimulation', '从站模拟'],
   ['periodicPoll', '周期轮询'], ['autoReconnect', '自动重连'], ['scriptedWrite', '脚本写入'],
-  ['can', 'CAN'], ['waveform', '波形'], ['diskCapture', '写盘采集'],
+  ['can', 'CAN'], ['diskCapture', '写盘采集'],
 ];
 
 export function hostPort(host, port) {
@@ -112,9 +133,10 @@ const PARITY_LETTER = { none: 'N', odd: 'O', even: 'E', mark: 'M', space: 'S' };
 export function channelSummary(ch) {
   const s = (ch && ch.settings) || {};
   switch (ch && ch.type) {
-    case 'serial': return `${s.portName} · ${s.baudRate} ${s.dataBits}${PARITY_LETTER[s.parity] || '?'}${s.stopBits}`;
-    case 'jlinkRtt': return s.mode === 'bridge' ? `RTT 0 · ${hostPort(s.host, s.port)}`
-      : `RTT 0 · ${s.device} · ${s.interface} ${s.speedKHz} kHz${s.serialNumber ? ` · S/N ${s.serialNumber}` : ''}`;
+    case 'serial': return `${s.portName} · ${s.baudRate} · ${s.dataBits}${PARITY_LETTER[s.parity] || '?'}${s.stopBits}`;
+    case 'jlinkRtt': return s.mode === 'bridge'
+      ? `RTT 0 · ${hostPort(s.host, s.port)}${s.rttAddress ? ` · ${s.rttAddress}` : ''}`
+      : `RTT 0 · ${s.device} · ${s.interface} ${s.speedKHz}kHz${s.rttAddress ? ` · ${s.rttAddress}` : ''}`;
     case 'tcpClient': return hostPort(s.host, s.port);
     case 'tcpServer': return `监听 ${hostPort(s.localAddress, s.localPort)}`;
     case 'udp': return `${hostPort(s.localAddress, s.localPort)} → ${s.remoteAddress ? hostPort(s.remoteAddress, s.remotePort) : '无远端'}`;
@@ -126,21 +148,18 @@ export function channelChips(ch) {
   switch (ch && ch.type) {
     case 'serial':
       return [
-        s.portName || '未设端口',
-        String(s.baudRate || ''),
-        `${s.dataBits}${PARITY_LETTER[s.parity] || '?'}${s.stopBits}`,
-        FLOW_TEXT[s.flowControl] || '无流控',
+        `${s.baudRate || ''} · ${s.dataBits}${PARITY_LETTER[s.parity] || '?'}${s.stopBits}${s.flowControl && s.flowControl !== 'none' ? ` · ${FLOW_TEXT[s.flowControl]}` : ''}`,
       ].filter(Boolean);
     case 'jlinkRtt':
       return s.mode === 'bridge'
-        ? ['RTT 0', '已有服务', hostPort(s.host, s.port)]
-        : ['RTT 0', 'USB', s.device, `${s.interface} ${s.speedKHz} kHz`, s.serialNumber ? `S/N ${s.serialNumber}` : ''].filter(Boolean);
+        ? [`RTT 0 · ${hostPort(s.host, s.port)}`, s.rttAddress || ''].filter(Boolean)
+        : [`${s.device} · ${s.interface} ${s.speedKHz} kHz`, s.serialNumber ? `S/N ${s.serialNumber}` : '', s.rttAddress || ''].filter(Boolean);
     case 'tcpClient':
-      return ['TCP 客户端', hostPort(s.host, s.port), `超时 ${s.connectTimeoutMs} ms`];
+      return [hostPort(s.host, s.port)];
     case 'tcpServer':
-      return ['TCP 监听', hostPort(s.localAddress, s.localPort)];
+      return [`监听 ${hostPort(s.localAddress, s.localPort)}`];
     case 'udp':
-      return ['UDP', `本地 ${hostPort(s.localAddress, s.localPort)}`, s.remoteAddress ? `远端 ${hostPort(s.remoteAddress, s.remotePort)}` : '仅接收'];
+      return [`${hostPort(s.localAddress, s.localPort)} → ${s.remoteAddress ? hostPort(s.remoteAddress, s.remotePort) : '仅接收'}`];
     default:
       return [];
   }

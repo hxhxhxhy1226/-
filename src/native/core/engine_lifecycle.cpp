@@ -26,6 +26,10 @@ ops::OpError opError(const hal::Error& e) {
   return o;
 }
 
+void leakTransport(std::unique_ptr<hal::Transport>& t) {
+  (void)t.release();
+}
+
 // Stops the I/O threads of `inst` and closes its handles; call without the engine lock.
 // When the OS did not finish pending I/O in time the transport keeps memory the OS may
 // still write to (hal/transport.h), so it is leaked together with its proxy.
@@ -34,8 +38,8 @@ bool shutdownUnlocked(Instance& inst, int timeoutMs) {
   if (inst.transport) ok = inst.transport->shutdown(timeoutMs);
   if (inst.proxy) inst.proxy->detach();
   if (!ok) {
-    (void)inst.transport.release();  // deliberate leak
-    (void)inst.proxy.release();      // late callbacks still find a detached proxy
+    leakTransport(inst.transport);  // deliberate leak
+    (void)inst.proxy.release();     // late callbacks still find a detached proxy
   }
   return ok;
 }
@@ -53,7 +57,7 @@ void reapInstance(Engine::Impl& d, ChannelRuntime& rt) {
 void recoverJob(Engine::Impl& d, ChannelRuntime& rt, Job& job) {
   rt.inflightSeq = 0;
   if (job.instance) {
-    (void)job.instance->transport.release();
+    leakTransport(job.instance->transport);
     (void)job.instance->proxy.release();
   }
   const hal::Error internal = halError("io_error", "内部错误");
@@ -93,6 +97,7 @@ void Engine::Impl::workerLoop(ChannelRuntime* rt) {
         case Job::Type::Send: runSend(*rt, job, lock); break;
         case Job::Type::Modbus: runModbus(*rt, job, lock); break;
         case Job::Type::Reap: runReap(*rt, job, lock); break;
+        case Job::Type::Lines: runLines(*rt, job, lock); break;
       }
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();
@@ -156,6 +161,12 @@ void Engine::Impl::runOpen(ChannelRuntime& rt, Job& job, std::unique_lock<std::m
     return;
   }
   inst->transport = std::move(transport);
+  if (const auto* serial = std::get_if<project::SerialSettings>(&job.channel.settings)) {
+    inst->hasModemLines = true;
+    inst->dtr = true;
+    inst->rtsControllable = serial->flowControl != project::FlowControl::Hardware;
+    inst->rts = inst->rtsControllable;
+  }
   const auto* rtt = std::get_if<project::JLinkRttSettings>(&job.channel.settings);
   inst->endpointKnown = inst->type != project::ChannelType::Serial && (!rtt || rtt->mode == "bridge");
   if (inst->endpointKnown) inst->endpoint = std::move(ep);
@@ -200,7 +211,7 @@ void Engine::Impl::runClose(ChannelRuntime& rt, Job& job, std::unique_lock<std::
   std::unique_ptr<Instance> gone = std::move(rt.inst);
   if (!ok) {
     // The OS may still write to the transport's buffers: keep them for good.
-    (void)gone->transport.release();
+    leakTransport(gone->transport);
     (void)gone->proxy.release();
   }
   flushAll(rt, *gone, clock::monotonicUs());

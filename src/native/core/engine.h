@@ -88,6 +88,7 @@ class Engine {
   ApiResult deleteChannel(const std::string& channelId, const std::string* expectedRevision);
   ApiResult openChannel(const std::string& channelId);
   ApiResult closeChannel(const std::string& channelId);
+  ApiResult setModemLines(const std::string& channelId, const Json& body);
   ApiResult send(const std::string& channelId, const Json& body);
   ApiResult modbusRequest(const std::string& channelId, const Json& body);
   ApiResult getOperation(const std::string& operationId);

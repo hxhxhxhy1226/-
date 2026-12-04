@@ -255,6 +255,7 @@ std::vector<Json> eventsSince(engine::Engine& eng, uint64_t cursor) {
 Json retainedState(engine::Engine& eng) {
   const Json snap = eng.snapshot(0);
   return Json{{"project", snap.at("project")}, {"channels", snap.at("channels")},
+              {"projectGeneration", snap.at("projectGeneration")},
               {"projectRevision", snap.at("projectRevision")},
               {"savedRevision", snap.at("savedRevision")}, {"dirty", snap.at("dirty")},
               {"projectFile", snap.at("projectFile")}};
@@ -273,6 +274,7 @@ struct Fixture {
                                             {"connectTimeoutMs", 1000}}},
         {"expectedRevision", revision()}});
     CHECK_EQ(added.status, 201);
+    CHECK_EQ(eng.snapshot(0).at("projectGeneration"), Json("0"));
     channelId = added.body.at("channel").at("id").get<std::string>();
     rename("基线工程");
   }
@@ -280,14 +282,19 @@ struct Fixture {
   std::string revision() { return eng.snapshot(0).at("projectRevision").get<std::string>(); }
 
   void rename(const char* name) {
+    const Json generation = eng.snapshot(0).at("projectGeneration");
     const ApiResult changed = eng.updateSettings(Json{{"expectedRevision", revision()},
                                                      {"projectName", name}});
     CHECK_EQ(changed.status, 200);
+    CHECK_EQ(eng.snapshot(0).at("projectGeneration"), generation);
   }
 
   Json save(const std::wstring& path) {
+    const Json generation = eng.snapshot(0).at("projectGeneration");
     picker->plan(path);
-    return awaitOperation(eng, eng.saveProject(Json{{"expectedRevision", revision()}, {"saveAs", true}}));
+    const Json operation = awaitOperation(eng, eng.saveProject(Json{{"expectedRevision", revision()}, {"saveAs", true}}));
+    CHECK_EQ(eng.snapshot(0).at("projectGeneration"), generation);
+    return operation;
   }
 
   ApiResult heldLoad(const std::wstring& path) {
@@ -346,6 +353,7 @@ EDT_TEST(engine_project_save_load_restores_config_once_and_resets_capture_counte
   const int pickerCalls = f.picker->calls();
   const Json directSave = awaitOperation(f.eng, f.eng.saveProject(Json{{"expectedRevision", f.revision()}, {"saveAs", false}}));
   CHECK_EQ(directSave.at("state"), Json("succeeded"));
+  CHECK_EQ(f.eng.snapshot(0).at("projectGeneration"), Json("0"));
   CHECK_EQ(f.picker->calls(), pickerCalls);  // existing file bypasses the picker
 
   f.rename("尚未保存的新名字");
@@ -356,6 +364,8 @@ EDT_TEST(engine_project_save_load_restores_config_once_and_resets_capture_counte
   CHECK_EQ(loaded.at("state"), Json("succeeded"));
   const Json snap = f.eng.snapshot(0);
   CHECK_EQ(snap.at("project"), savedDocument);
+  CHECK(!savedDocument.contains("projectGeneration"));  // runtime metadata never changes schema v1
+  CHECK_EQ(snap.at("projectGeneration"), Json("1"));
   CHECK_EQ(snap.at("projectRevision"), Json(std::to_string(std::stoull(beforeLoad) + 1)));
   CHECK_EQ(snap.at("savedRevision"), snap.at("projectRevision"));
   CHECK_EQ(snap.at("dirty"), Json(false));
@@ -367,8 +377,20 @@ EDT_TEST(engine_project_save_load_restores_config_once_and_resets_capture_counte
     if (event.at("type") == "project.updated") {
       ++loadedEvents;
       CHECK_EQ(event.at("cause"), Json("load"));
+      CHECK_EQ(event.at("projectGeneration"), Json("1"));
     }
   CHECK_EQ(loadedEvents, 1);
+
+  // Loading the same saved project again must still be distinguishable after an
+  // event-stream gap. Project identity stays the same; the runtime generation changes.
+  const Json projectId = snap.at("project").at("projectId");
+  f.picker->plan(path);
+  CHECK_EQ(awaitOperation(f.eng, f.eng.loadProject(Json{{"expectedRevision", f.revision()}})).at("state"),
+           Json("succeeded"));
+  CHECK_EQ(f.eng.snapshot(0).at("project").at("projectId"), projectId);
+  CHECK_EQ(f.eng.snapshot(0).at("projectGeneration"), Json("2"));
+  CHECK_EQ(f.save(path).at("state"), Json("succeeded"));
+  CHECK_EQ(f.eng.snapshot(0).at("projectGeneration"), Json("2"));
 }
 
 EDT_TEST(engine_project_cancel_load_or_save_preserves_document_file_and_counters) {

@@ -1,36 +1,111 @@
-// analysis.js: 数据分析 (ARCHITECTURE.md #ui 终端与分析, docs/API.md §3, §11). Counters and
-// KPI summary cards come from the snapshot plus data events. Saved filters and parser
-// bindings are project settings: PUT /projects/settings replaces the whole list, and the
-// page redraws from the project.updated event rather than from its own copy.
+// analysis.js: 数据分析 (ARCHITECTURE.md #ui 终端与分析, docs/API.md §3, §11). Counters,
+// KPI summary cards and the 60-second real-time SVG throughput trend chart come from the
+// snapshot plus live data events. Saved filters and parser bindings are project settings:
+// PUT /projects/settings replaces the whole list, and the page redraws from project.updated.
 import { $, el, svgEl, option, big, fmtCount, fmtBytes, newId, onFrame, replaceKeepFocus } from './util.js';
-import { S, on, emit, channels, channelById, runtime } from './state.js';
+import { S, on, emit, channels, channelById, runtime, channelErrors, totalErrors } from './state.js';
 import { TYPE_TEXT, TYPE_ICON_SHAPES, channelName, channelSummary, stateView } from './labels.js';
 import { commitSettings } from './ops.js';
 import { applyTerminalFilter } from './terminal.js';
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
 const DIR_TEXT = { both: '双向', rx: '只看接收 RX', tx: '只看发送 TX' };
 const PROTOCOL = { rtu: 'modbusRtu', tcp: 'modbusTcp' };
 const PROTOCOL_TEXT = { modbusRtu: 'Modbus RTU', modbusTcp: 'Modbus TCP' };
-const counterRows = new Map(); // channelId -> {tr, cells, typeIco, nameTxt, ico, st, renderedType}
+const counterRows = new Map(); // channelId -> {tr, cells, typeIco, nameTxt, dot, ico, st, renderedType}
 
 const list = (k) => (S.project && Array.isArray(S.project[k]) ? S.project[k] : []);
 const setText = (n, t) => { if (n && n.textContent !== t) n.textContent = t; };
+
+function svgNode(tag, attrs = {}, ...children) {
+  const node = typeof document.createElementNS === 'function'
+    ? document.createElementNS(SVG_NS, tag)
+    : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  for (const c of children) if (c) node.append(c);
+  return node;
+}
+
+// ---- Real-time 60s RX/TX Throughput SVG Chart (pure DOM, zero innerHTML) ----
+const renderChart = onFrame(() => {
+  const svg = $('an-chart');
+  if (!svg) return;
+  const rxArr = (S.throughput && S.throughput.rx) || [];
+  const txArr = (S.throughput && S.throughput.tx) || [];
+  const curRx = (S.throughput && S.throughput.curRx) || 0;
+  const curTx = (S.throughput && S.throughput.curTx) || 0;
+  const rxSeries = [...rxArr.slice(1), curRx];
+  const txSeries = [...txArr.slice(1), curTx];
+  const n = Math.max(rxSeries.length, txSeries.length, 2);
+
+  setText($('an-rate-rx'), fmtCount(curRx || rxArr[rxArr.length - 1] || 0));
+  setText($('an-rate-tx'), fmtCount(curTx || txArr[txArr.length - 1] || 0));
+
+  const W = 800;
+  const H = 220;
+  const P = 14;
+  let peak = 32;
+  for (let i = 0; i < n; i++) {
+    if ((rxSeries[i] || 0) > peak) peak = rxSeries[i];
+    if ((txSeries[i] || 0) > peak) peak = txSeries[i];
+  }
+  const maxY = peak * 1.2;
+
+  const toPoints = (arr) => arr.map((v, i) => [
+    P + (i * (W - 2 * P)) / Math.max(arr.length - 1, 1),
+    H - P - ((v || 0) / maxY) * (H - 2 * P),
+  ]);
+  const linePath = (pts) => `M${pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' L')}`;
+  const areaPath = (pts) => `${linePath(pts)} L${pts[pts.length - 1][0].toFixed(1)},${H - P} L${pts[0][0].toFixed(1)},${H - P} Z`;
+
+  const rxPts = toPoints(rxSeries);
+  const txPts = toPoints(txSeries);
+
+  const defs = svgNode('defs', {},
+    svgNode('linearGradient', { id: 'an-grad-rx', x1: '0', y1: '0', x2: '0', y2: '1' },
+      svgNode('stop', { offset: '0%', 'stop-color': 'var(--rx)', 'stop-opacity': '0.22' }),
+      svgNode('stop', { offset: '100%', 'stop-color': 'var(--rx)', 'stop-opacity': '0' })),
+    svgNode('linearGradient', { id: 'an-grad-tx', x1: '0', y1: '0', x2: '0', y2: '1' },
+      svgNode('stop', { offset: '0%', 'stop-color': 'var(--tx)', 'stop-opacity': '0.18' }),
+      svgNode('stop', { offset: '100%', 'stop-color': 'var(--tx)', 'stop-opacity': '0' })));
+
+  const gridLines = [0.25, 0.5, 0.75].map((f) => {
+    const y = (H - P - (H - 2 * P) * f).toFixed(1);
+    return svgNode('line', { x1: P, y1: y, x2: W - P, y2: y, stroke: 'var(--line)', 'stroke-dasharray': '3 5' });
+  });
+
+  const lastRx = rxPts[rxPts.length - 1];
+  const lastTx = txPts[txPts.length - 1];
+
+  svg.replaceChildren(
+    defs,
+    ...gridLines,
+    svgNode('path', { d: areaPath(rxPts), fill: 'url(#an-grad-rx)' }),
+    svgNode('path', { d: areaPath(txPts), fill: 'url(#an-grad-tx)' }),
+    svgNode('path', { d: linePath(rxPts), fill: 'none', stroke: 'var(--rx)', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+    svgNode('path', { d: linePath(txPts), fill: 'none', stroke: 'var(--tx)', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', opacity: '0.86' }),
+    svgNode('circle', { cx: lastRx[0].toFixed(1), cy: lastRx[1].toFixed(1), r: '4', fill: 'var(--rx)', stroke: 'var(--panel)', 'stroke-width': '2' }),
+    svgNode('circle', { cx: lastTx[0].toFixed(1), cy: lastTx[1].toFixed(1), r: '3.5', fill: 'var(--tx)', stroke: 'var(--panel)', 'stroke-width': '2' }),
+  );
+});
 
 // ---- KPI summary & counters (updated in place; no focusable content) ----
 function counterRow() {
   const typeIco = el('span', { class: 'ch-type-ico sm-ico', 'aria-hidden': 'true' });
   const nameTxt = el('span', { class: 'an-ch-name' });
-  const ico = el('span', { class: 'ico', 'aria-hidden': 'true' });
+  const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
+  const ico = el('span', { class: 'ico sr-only', 'aria-hidden': 'true' });
   const st = el('span');
   const cells = [
     el('th', { scope: 'row' }, el('span', { class: 'an-ch-wrap' }, typeIco, nameTxt)),
-    el('td', { class: 'state' }, ico, ' ', st),
+    el('td', { class: 'state' }, el('span', { class: 'state-inline' }, dot, ico, st)),
     el('td', { class: 'num mono rx-c' }),
     el('td', { class: 'num mono tx-c' }),
     el('td', { class: 'num mono' }),
     el('td', { class: 'num mono' }),
+    el('td', { class: 'num mono' }),
   ];
-  return { tr: el('tr', {}, cells), cells, typeIco, nameTxt, ico, st, renderedType: '' };
+  return { tr: el('tr', {}, cells), cells, typeIco, nameTxt, dot, ico, st, renderedType: '' };
 }
 
 const renderCounters = onFrame(() => {
@@ -43,7 +118,7 @@ const renderCounters = onFrame(() => {
   let totRxEvents = 0n;
   let totTxEvents = 0n;
   let runningCount = 0;
-  let errorCount = 0;
+  let errorStateCount = 0;
 
   all.forEach((ch, i) => {
     let r = counterRows.get(ch.id);
@@ -59,6 +134,7 @@ const renderCounters = onFrame(() => {
     const txB = big(c.txBytes);
     const rxE = big(c.rxEvents);
     const txE = big(c.txEvents);
+    const errs = channelErrors(ch.id);
     totRxBytes += rxB;
     totTxBytes += txB;
     totRxEvents += rxE;
@@ -66,15 +142,19 @@ const renderCounters = onFrame(() => {
 
     const sv = stateView(ch, runtime(ch.id));
     if (sv.state === 'running') runningCount++;
-    else if (sv.state === 'error') errorCount++;
+    else if (sv.state === 'error') errorStateCount++;
 
     setText(r.nameTxt, channelName(ch));
+    r.dot.className = `dot dot-${sv.state}`;
     setText(r.ico, sv.icon);
-    r.ico.className = `ico st-${sv.state}`;
+    r.ico.className = `ico sr-only st-${sv.state}`;
     setText(r.st, sv.text);
     [rxB, txB, rxE, txE].forEach((v, k) => setText(r.cells[k + 2], fmtCount(v)));
+    setText(r.cells[6], fmtCount(errs));
+    r.cells[6].className = errs ? 'num mono st-error' : 'num mono';
   });
 
+  const obsErrs = totalErrors();
   $('an-counters-empty').hidden = all.length > 0;
   setText($('kpi-rx'), fmtBytes(totRxBytes));
   setText($('kpi-rx-sub'), `${fmtCount(totRxBytes)} 字节`);
@@ -83,9 +163,12 @@ const renderCounters = onFrame(() => {
   setText($('kpi-frames'), fmtCount(totRxEvents + totTxEvents));
   setText($('kpi-frames-sub'), `RX ${fmtCount(totRxEvents)} · TX ${fmtCount(totTxEvents)}`);
   setText($('kpi-active'), `${runningCount} / ${all.length}`);
-  setText($('kpi-active-sub'), errorCount
-    ? `${runningCount} 运行中 · ${errorCount} 错误`
-    : runningCount ? `${runningCount} 个通道运行中` : '当前无运行通道');
+  const subParts = [];
+  if (runningCount) subParts.push(`${runningCount} 个通道在线`);
+  else subParts.push('当前无在线通道');
+  if (errorStateCount) subParts.push(`${errorStateCount} 异常`);
+  if (obsErrs) subParts.push(`${obsErrs} 错误帧`);
+  setText($('kpi-active-sub'), subParts.join(' · '));
 });
 
 const commit = (patch, noteId, okText) => commitSettings(patch, $(noteId), okText);
@@ -143,13 +226,17 @@ function renderParsers() {
     const c = parserFor(ch);
     const proto = (cur && cur.protocol) || c.protocol;
     const cell = proto
-      ? el('label', { class: 'check' }, el('input', {
-        type: 'checkbox', checked: !!cur, dataset: { key: `par:${ch.id}` },
-        onchange: (e) => setParser(ch, e.target.checked ? proto : null, e.target),
-      }), `解析为 ${PROTOCOL_TEXT[proto] || proto}`)
+      ? el('label', { class: 'check sw-check' },
+        el('span', { class: 'sw' },
+          el('input', {
+            type: 'checkbox', checked: !!cur, dataset: { key: `par:${ch.id}` },
+            onchange: (e) => setParser(ch, e.target.checked ? proto : null, e.target),
+          }),
+          el('i', {})),
+        el('span', { text: `解析为 ${PROTOCOL_TEXT[proto] || proto}` }))
       : el('span', { class: 'sub', text: `⊘ ${c.reason}` });
     return el('tr', {}, el('th', { scope: 'row', text: channelName(ch) }),
-      el('td', { text: `${TYPE_TEXT[ch.type] || ch.type} · ${channelSummary(ch)}` }), el('td', {}, cell));
+      el('td', { class: 'mono sub-cell', text: `${TYPE_TEXT[ch.type] || ch.type} · ${channelSummary(ch)}` }), el('td', {}, cell));
   }), $('an-parsers-title'));
   $('an-parsers-empty').hidden = channels().length > 0;
 }
@@ -166,10 +253,12 @@ async function setParser(ch, protocol, box) {
 
 export function initAnalysis() {
   $('form-filter').addEventListener('submit', addFilter);
-  on('counters', renderCounters);
+  on('counters', () => { renderCounters(); renderChart(); });
   on('runtime', renderCounters);
-  on('project', () => { renderCounters(); renderFilterForm(); renderFilters(); renderParsers(); });
+  on('metrics', () => { renderCounters(); renderChart(); });
+  on('project', () => { renderCounters(); renderChart(); renderFilterForm(); renderFilters(); renderParsers(); });
   renderCounters();
+  renderChart();
   renderFilterForm();
   renderFilters();
   renderParsers();

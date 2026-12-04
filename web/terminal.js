@@ -2,15 +2,16 @@
 // 2000 rows (data, peer and line events, notices) and the DOM never holds more.
 // Pausing, clearing and filtering change only the view: capture continues and no device
 // data is cleared. Stream channels (serial, tcpClient, tcpServer, jlinkRtt) share
-// per-(channel, direction, peer) streaming UTF-8 decoding and optional short-gap
-// coalescing (<= 15 ms, <= 4096 B). UDP datagrams are never coalesced and decode
-// independently per datagram.
-import { $, el, big, fmtTime, toHex, textView, b64ToBytes, onFrame, option } from './util.js';
-import { on, channels, channelById, runtime } from './state.js';
-import { channelName, hostPort, LINE_ERROR_TEXT } from './labels.js';
+// per-(channel, direction, peer) streaming UTF-8 decoding, automatic boundary wrapping,
+// multi-slice rendering for large bursts, and optional short-gap coalescing (<= 15 ms,
+// <= 4096 B). UDP datagrams are never coalesced and decode independently per datagram.
+import { $, el, svgEl, big, fmtTime, toHex, textView, b64ToBytes, onFrame, option, toast, downloadTextFile } from './util.js';
+import { S, on, channels, channelById, runtime } from './state.js';
+import { channelName, hostPort, LINE_ERROR_TEXT, UI_ICON_SHAPES } from './labels.js';
 
 const VIEW_ROWS = 2000;          // limits.viewRows
-const MAX_ROW_BYTES = 4096;      // bytes rendered per row; the row says when more arrived
+const MAX_ROW_BYTES = 4096;      // bytes rendered per row; stream bursts > 4096 B split cleanly across rows
+const MAX_EVENT_SLICES = 32;     // max rows emitted from a single giant stream event (128 KiB)
 const COALESCE_GAP_US = 15000n;  // 15 ms idle window for coalescing adjacent stream chunks
 const STREAM_TYPES = new Set(['serial', 'tcpClient', 'tcpServer', 'jlinkRtt']);
 const GAP_REASON = {
@@ -27,12 +28,28 @@ let evicted = 0;        // data/event rows pushed out of the ring since the last
 let pausedAdded = 0;
 let paused = false;
 let coalesce = true;    // stream short-gap coalescing (never affects UDP or raw bytes)
+let wrapLines = true;   // automatic boundary line wrapping (default ON: zero horizontal scroll)
 let follow = true;      // keep the newest row in view; cleared when the user scrolls up, set again at the bottom
 let view = 'auto';      // RTT log text and other channels' Hex can share the same timeline
 let filter = { channelId: '', direction: '', query: '' };
+let pendingChannelFilter = null; // channelId selected before SSE project.updated arrives
 let list = null;
 // channelId -> Map<`${direction}\0${peerId}`, { decoder: TextDecoder, lastRow: object|null }>
 const channelStreams = new Map();
+
+const RTT_LEVEL_RE = /^(?:[ \t\r]|\u241b\[[0-9;?]*[A-Za-z])*(?:\[[0-9:. -]+\]\s*)?\[?([IDWE])\//;
+const RTT_LEVEL_CLASS = {
+  I: 'rtt-info',
+  D: 'rtt-debug',
+  W: 'rtt-warn',
+  E: 'rtt-error',
+};
+const RTT_CLASSES = ['rtt-info', 'rtt-debug', 'rtt-warn', 'rtt-error', 'rtt-other'];
+
+export function classifyRttLogLine(line) {
+  const m = RTT_LEVEL_RE.exec(line);
+  return (m && RTT_LEVEL_CLASS[m[1]]) || 'rtt-other';
+}
 
 const nowUs = () => BigInt(Date.now()) * 1000n;
 const reasonText = (r) => (r && typeof r === 'object' ? r.message || r.code : r) || '';
@@ -210,6 +227,8 @@ function canCoalesce(prev, ch, ev, channelType, tsBig, all, incomingCount, peerI
   if (prev.truncated || ev.truncated) return false;
   if (all.length === 0 || incomingCount !== all.length || prev.byteCount !== prev.bytes.length) return false;
   if (prev.byteCount + all.length > MAX_ROW_BYTES) return false;
+  // On RTT log streams, keep complete newline-terminated lines as distinct timestamped rows.
+  if (channelType === 'jlinkRtt' && prev.bytes.length > 0 && prev.bytes[prev.bytes.length - 1] === 0x0a) return false;
   const delta = tsBig - prev.lastTs;
   if (delta < 0n) return false;
   // Timestamp is recorded when OS ReadFile completes (after incomingCount bytes clocked in);
@@ -219,19 +238,64 @@ function canCoalesce(prev, ch, ev, channelType, tsBig, all, incomingCount, peerI
   return idleUs <= COALESCE_GAP_US + tailAllowanceUs;
 }
 
+function dirBadge(direction) {
+  if (direction === 'event') {
+    return el('span', { class: 'dir' }, svgEl('0 0 24 24', UI_ICON_SHAPES.diamond, 'svg-ico dir-ico'), '事件');
+  }
+  const isRx = direction === 'rx';
+  return el('span', { class: 'dir' },
+    svgEl('0 0 24 24', isRx ? UI_ICON_SHAPES.arrowDown : UI_ICON_SHAPES.arrowUp, 'svg-ico dir-ico'),
+    isRx ? 'RX' : 'TX');
+}
+
+function applyBytesContent(bytesEl, e) {
+  const text = displayBytes(e);
+  bytesEl.classList.remove(...RTT_CLASSES);
+  if (e.channelType !== 'jlinkRtt' || e.direction !== 'rx' || !isTextShown(e)) {
+    if (bytesEl.childElementCount) bytesEl.replaceChildren();
+    bytesEl.textContent = text;
+    return;
+  }
+  const lines = text.match(/[^\n]*\n|[^\n]+/g);
+  if (!lines || lines.length <= 1) {
+    if (bytesEl.childElementCount) bytesEl.replaceChildren();
+    bytesEl.textContent = text;
+    bytesEl.classList.add(classifyRttLogLine(text));
+    return;
+  }
+  const runs = [];
+  for (const line of lines) {
+    const cls = classifyRttLogLine(line);
+    const prev = runs[runs.length - 1];
+    if (prev && prev.cls === cls) prev.text += line;
+    else runs.push({ cls, text: line });
+  }
+  if (runs.length === 1) {
+    if (bytesEl.childElementCount) bytesEl.replaceChildren();
+    bytesEl.textContent = text;
+    bytesEl.classList.add(runs[0].cls);
+    return;
+  }
+  bytesEl.textContent = '';
+  bytesEl.replaceChildren(...runs.map((r) => el('span', { class: r.cls, text: r.text })));
+}
+
 function rowNode(e) {
   const t = el('span', { class: 't', text: fmtTime(e.ts) });
   if (e.kind === 'notice') return el('div', { class: `row notice ${e.tone}` }, t, el('span', { class: 'msg', text: e.text }));
   const ch = el('span', { class: 'ch', text: e.where, title: e.where });
   if (e.kind === 'event') {
-    return el('div', { class: 'row event' }, t, ch, el('span', { class: 'dir', text: '◇ 事件' }),
+    return el('div', { class: 'row event' }, t, ch, dirBadge('event'),
       el('span', { class: 'len' }), el('span', { class: 'msg', text: e.text }));
   }
   const flagText = rowFlagsText(e);
-  return el('div', { class: `row ${e.direction}` }, t, ch,
-    el('span', { class: 'dir', text: e.direction === 'rx' ? '↓ RX' : '↑ TX' }),
+  const bytesNode = el('span', { class: 'bytes' });
+  applyBytesContent(bytesNode, e);
+  const rowCls = e.channelType === 'jlinkRtt' && e.direction === 'rx' ? `row ${e.direction} rtt-rx` : `row ${e.direction}`;
+  return el('div', { class: rowCls }, t, ch,
+    dirBadge(e.direction),
     el('span', { class: 'len', text: `${e.byteCount} B` }),
-    el('span', { class: 'bytes', text: displayBytes(e) }),
+    bytesNode,
     flagText ? el('span', { class: 'flag', text: flagText }) : null);
 }
 
@@ -240,7 +304,7 @@ function updateRowNode(e) {
   const lenNode = e.node.querySelector('.len');
   if (lenNode) lenNode.textContent = `${e.byteCount} B`;
   const bytesNode = e.node.querySelector('.bytes');
-  if (bytesNode) bytesNode.textContent = displayBytes(e);
+  if (bytesNode) applyBytesContent(bytesNode, e);
   const flagText = rowFlagsText(e);
   const flagNode = e.node.querySelector('.flag');
   if (flagNode) flagNode.textContent = flagText;
@@ -300,35 +364,77 @@ function syncDirectionControls() {
   }
 }
 
+function ensureChannelOption(sel, id) {
+  if (!sel || !id) return;
+  const opts = sel.options || sel.children || [];
+  for (let i = 0; i < opts.length; i++) {
+    if (opts[i].value === id) return;
+  }
+  sel.replaceChildren(option('', '全部通道'), ...channels().map((c) => option(c.id, channelName(c))));
+}
+
+function selectChannelFilter(id) {
+  if (!id) {
+    pendingChannelFilter = null;
+    const sel = $('filter-channel');
+    if (sel) sel.value = '';
+    if (filter.channelId !== '') { filter.channelId = ''; rebuild(); }
+    return;
+  }
+  if (!channelById(id)) {
+    pendingChannelFilter = id;
+    return;
+  }
+  pendingChannelFilter = null;
+  const sel = $('filter-channel');
+  ensureChannelOption(sel, id);
+  if (sel) sel.value = id;
+  if (filter.channelId !== id) {
+    filter.channelId = id;
+    rebuild();
+  }
+}
+
 function updateChannelFilter() {
   const sel = $('filter-channel');
-  const keep = filter.channelId;
+  const wanted = pendingChannelFilter && channelById(pendingChannelFilter)
+    ? pendingChannelFilter
+    : (channelById(filter.channelId) ? filter.channelId : '');
+  if (wanted && wanted === pendingChannelFilter) pendingChannelFilter = null;
   sel.replaceChildren(option('', '全部通道'), ...channels().map((c) => option(c.id, channelName(c))));
-  sel.value = channelById(keep) ? keep : '';
+  sel.value = wanted;
   if (sel.value !== filter.channelId) { filter.channelId = sel.value; rebuild(); }
 }
 
 // Used by 数据分析 to apply a saved filter ({direction: rx|tx|both, channelId?}).
 export function applyTerminalFilter(f) {
+  pendingChannelFilter = null;
   filter = {
     channelId: f.channelId && channelById(f.channelId) ? f.channelId : '',
     direction: f.direction === 'rx' || f.direction === 'tx' ? f.direction : '',
     query: filter.query,
   };
-  $('filter-channel').value = filter.channelId;
+  const sel = $('filter-channel');
+  ensureChannelOption(sel, filter.channelId);
+  if (sel) sel.value = filter.channelId;
   syncDirectionControls();
   rebuild();
 }
 
 export function initTerminal() {
   list = $('msglist');
+  list.classList.toggle('nowrap', !wrapLines);
   list.addEventListener('scroll', () => {
     follow = list.scrollHeight - list.scrollTop - list.clientHeight < 8;
   }, { passive: true });
   // The notes above the list, the drawer and window resizes change the list height without a
   // scroll event; re-pin so that following does not silently stop.
   new ResizeObserver(() => { if (follow && !paused) list.scrollTop = list.scrollHeight; }).observe(list);
-  $('filter-channel').addEventListener('change', (e) => { filter.channelId = e.target.value; rebuild(); });
+  $('filter-channel').addEventListener('change', (e) => {
+    pendingChannelFilter = null;
+    filter.channelId = e.target.value;
+    rebuild();
+  });
   const dirSel = $('filter-dir');
   if (dirSel) {
     dirSel.addEventListener('change', (e) => {
@@ -356,6 +462,17 @@ export function initTerminal() {
   for (const r of document.querySelectorAll('input[name="term-view"]')) {
     r.addEventListener('change', () => { if (r.checked) { view = r.value; rebuild(); } });
   }
+  const wrapBtn = $('btn-wrap');
+  if (wrapBtn) {
+    wrapBtn.setAttribute('aria-pressed', String(wrapLines));
+    wrapBtn.addEventListener('click', () => {
+      wrapLines = !wrapLines;
+      wrapBtn.setAttribute('aria-pressed', String(wrapLines));
+      list.classList.toggle('nowrap', !wrapLines);
+      if (follow && !paused) list.scrollTop = list.scrollHeight;
+      toast(wrapLines ? '已开启到边界自动换行' : '已切换为单行横向滚动');
+    });
+  }
   const coalesceBtn = $('btn-coalesce');
   if (coalesceBtn) {
     coalesceBtn.setAttribute('aria-pressed', String(coalesce));
@@ -363,13 +480,18 @@ export function initTerminal() {
       coalesce = !coalesce;
       coalesceBtn.setAttribute('aria-pressed', String(coalesce));
       if (!coalesce) sealTail();
+      toast(coalesce ? '已开启智能合包显示' : '已关闭合包（逐块显示）');
     });
   }
   const pause = $('btn-pause');
   pause.addEventListener('click', () => {
     paused = !paused;
     pause.setAttribute('aria-pressed', String(paused));
+    pause.title = paused ? '继续滚动' : '暂停滚动';
+    pause.setAttribute('aria-label', paused ? '继续滚动' : '暂停滚动');
+    pause.replaceChildren(svgEl('0 0 24 24', paused ? UI_ICON_SHAPES.play : UI_ICON_SHAPES.pause, 'svg-ico'));
     if (paused) { sealTail(); pausedAdded = 0; notes(); } else rebuild();
+    toast(paused ? '已暂停滚动（后台采集继续）' : '已恢复实时滚动');
   });
   $('btn-clear').addEventListener('click', () => {
     channelStreams.clear();
@@ -382,7 +504,26 @@ export function initTerminal() {
     evicted = 0;
     notice('已清屏（采集继续）', 'clear');
     rebuild();
+    toast('终端日志已清空');
   });
+  const exportBtn = $('btn-export-log');
+  if (exportBtn) {
+    exportBtn.addEventListener('click', () => {
+      const lines = [];
+      for (let i = ringHead; i < ring.length; i++) {
+        const e = ring[i];
+        if (!visible(e)) continue;
+        if (e.kind === 'notice') lines.push(`[${fmtTime(e.ts)}] [NOTICE] ${e.text}`);
+        else if (e.kind === 'event') lines.push(`[${fmtTime(e.ts)}] [${e.where}] [EVENT] ${e.text}`);
+        else lines.push(`[${fmtTime(e.ts)}] [${e.where}] ${e.direction.toUpperCase()} (${e.byteCount} B) ${displayBytes(e)}`);
+      }
+      if (!lines.length) { toast('当前视图暂无可导出的日志'); return; }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      if (downloadTextFile(`linkscope-terminal-${stamp}.log`, lines.join('\r\n') + '\r\n')) {
+        toast(`已导出 ${lines.length} 行日志为 .log`);
+      }
+    });
+  }
   on('data', (ev) => {
     const ch = channelById(ev.channelId);
     const channelType = ch ? ch.type : '';
@@ -401,7 +542,9 @@ export function initTerminal() {
       prev.byteCount += incomingCount;
       prev.streamText = (prev.streamText || '') + chunkText;
       prev.lastTs = tsBig;
-      if (prev.byteCount >= MAX_ROW_BYTES) prev.sealed = true;
+      if (prev.byteCount >= MAX_ROW_BYTES || (channelType === 'jlinkRtt' && all.length > 0 && all[all.length - 1] === 0x0a)) {
+        prev.sealed = true;
+      }
       stream.lastRow = prev;
       if (!paused) {
         if (prev.node) {
@@ -412,6 +555,32 @@ export function initTerminal() {
           pending.push(prev);
           flush();
         }
+      }
+      return;
+    }
+
+    // Large stream bursts (> 4096 B, e.g. 64 KiB serial TX or RTT dump) split cleanly across
+    // consecutive 4096 B rows so all bytes remain readable without horizontal scrolling.
+    if (isStream && !ev.truncated && incomingCount === all.length && all.length > MAX_ROW_BYTES) {
+      const stream = getStream(ev.channelId, ev.direction, peerId);
+      const totalSlices = Math.ceil(all.length / MAX_ROW_BYTES);
+      const shownSlices = Math.min(totalSlices, MAX_EVENT_SLICES);
+      const whereText = where(ev);
+      for (let s = 0; s < shownSlices; s++) {
+        const start = s * MAX_ROW_BYTES;
+        const isLastShown = s === shownSlices - 1;
+        const shownSlice = all.subarray(start, Math.min(start + MAX_ROW_BYTES, all.length));
+        const fullTail = isLastShown ? all.subarray(start) : shownSlice;
+        const row = {
+          kind: 'data', ts: ev.timestampUs, lastTs: tsBig, channelId: ev.channelId, channelType,
+          direction: ev.direction, peerId, operationId, where: whereText,
+          byteCount: fullTail.length, truncated: false, bytes: new Uint8Array(shownSlice),
+          sealed: !isLastShown || fullTail.length >= MAX_ROW_BYTES,
+          inPending: false,
+        };
+        row.streamText = decodeStreamChunk(stream, row.bytes, fullTail);
+        stream.lastRow = row;
+        push(row);
       }
       return;
     }
@@ -459,7 +628,10 @@ export function initTerminal() {
     endAllStreams();
     notice(`事件缺口：期间数据未补回（${GAP_REASON[reason] || reason}）`, 'gap');
   });
+  on('selection', selectChannelFilter);
+  on('channelActivate', selectChannelFilter);
   on('project', (ev) => {
+    if (ev.cause === 'load' || ev.instanceChanged || ev.projectChanged) pendingChannelFilter = null;
     if (ev.cause === 'load') sealTail();
     for (const id of [...channelStreams.keys()]) {
       const ch = channelById(id);
@@ -469,4 +641,6 @@ export function initTerminal() {
     }
     updateChannelFilter();
   });
+  updateChannelFilter();
+  if (S.selectedChannelId) selectChannelFilter(S.selectedChannelId);
 }

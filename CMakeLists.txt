@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EmbeddedDebugTerminal VERSION 0.3.0 LANGUAGES CXX)
+project(EmbeddedDebugTerminal VERSION 0.8.0 LANGUAGES CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "EmbeddedDebugTerminal targets Windows 10/11 only.")
@@ -72,6 +72,8 @@ endif()
 file(GLOB EDT_APP_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/native/app/*.cpp)
 if(EDT_APP_SOURCES)
   enable_language(RC)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/src/native/app/app.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/native/app/app.ico;${CMAKE_SOURCE_DIR}/src/native/app/app.manifest")
   add_executable(EmbeddedDebugTerminal WIN32 ${EDT_APP_SOURCES}
                  ${CMAKE_SOURCE_DIR}/src/native/app/app.rc)
   target_include_directories(EmbeddedDebugTerminal PRIVATE ${CMAKE_SOURCE_DIR}/src/native/app)

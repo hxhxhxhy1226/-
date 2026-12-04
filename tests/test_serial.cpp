@@ -14,11 +14,16 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/clock.h"
+#include "hal/serial_control_internal.h"
 #include "hal/transport.h"
 #include "testing.h"
 
@@ -207,6 +212,9 @@ EDT_TEST(cancel_during_open_returns_promptly) {
 EDT_TEST(lifecycle_without_open) {
   const uint8_t data[4] = {1, 2, 3, 4};
   auto t = edt::hal::makeSerialTransport(settingsFor(unusedPort()));
+  const auto linesBefore = t->setModemLines(true, std::nullopt);
+  CHECK(linesBefore.has_value());
+  CHECK_EQ(linesBefore->code, std::string("io_error"));
   const auto before = t->write(0, data, sizeof(data));
   CHECK(before.error.has_value());
   CHECK_EQ(before.error->code, std::string("io_error"));
@@ -286,6 +294,590 @@ EDT_TEST(read_timeouts_scale_with_baud_and_clamp_safely) {
   CHECK_EQ(make(300).intervalMs, uint32_t{20});
   CHECK_EQ(make(0).intervalMs, uint32_t{20});
   CHECK_EQ(make(0).totalMultiplierMs, uint32_t{0});
+}
+
+EDT_TEST(modem_lines_reject_unopened_and_stopped_transport_without_touching_a_port) {
+  for (edt::project::FlowControl flow : {edt::project::FlowControl::None,
+                                       edt::project::FlowControl::Software,
+                                       edt::project::FlowControl::Hardware}) {
+    SerialSettings settings;
+    settings.portName = "COM1";  // deliberately never opened, even if this machine has it
+    settings.flowControl = flow;
+    auto t = edt::hal::makeSerialTransport(settings);
+    const std::vector<std::pair<std::optional<bool>, std::optional<bool>>> requests = {
+        {false, std::nullopt}, {std::nullopt, false}, {false, false}, {true, true}};
+    for (const auto& request : requests) {
+      const auto error = t->setModemLines(request.first, request.second);
+      CHECK(error.has_value());
+      CHECK_EQ(error->code, std::string("io_error"));
+    }
+    const int64_t before = edt::clock::monotonicUs();
+    t->requestStop();
+    CHECK(msSince(before) < 100);
+    for (const auto& request : requests) {
+      const auto error = t->setModemLines(request.first, request.second);
+      CHECK(error.has_value());
+      CHECK_EQ(error->code, std::string("stopping"));
+    }
+    CHECK(t->shutdown(0));
+    CHECK(t->shutdown(0));
+    const auto error = t->setModemLines(false, false);
+    CHECK(error.has_value());
+    CHECK_EQ(error->code, std::string("stopping"));
+  }
+}
+
+EDT_TEST(unopened_modem_control_lifecycle_releases_its_events_without_handle_leaks) {
+  SerialSettings settings;
+  settings.portName = "COM1";  // no CreateFileW, no real serial/USB access
+  {
+    auto warmup = edt::hal::makeSerialTransport(settings);
+    CHECK(warmup->shutdown(0));
+  }
+  const DWORD before = handleCount();
+  for (int i = 0; i < 32; ++i) {
+    auto t = edt::hal::makeSerialTransport(settings);
+    CHECK(t->setModemLines(false, false).has_value());
+    CHECK(t->shutdown(0));
+  }
+  CHECK(handleCount() <= before + 2);
+}
+
+namespace {
+
+using edt::hal::detail::SerialControlApi;
+using edt::hal::detail::SerialControlResult;
+using edt::hal::detail::SerialControlState;
+using edt::hal::detail::SerialControlStatus;
+
+struct FakeControlDriver {
+  bool resetOk = true;
+  DWORD resetError = ERROR_INVALID_HANDLE;
+  bool issueOk = true;
+  DWORD issueError = ERROR_IO_PENDING;
+  DWORD waitResult = WAIT_OBJECT_0;
+  DWORD waitError = ERROR_INVALID_PARAMETER;
+  bool cancelOk = true;
+  DWORD cancelError = ERROR_NOT_FOUND;
+  DWORD cancelWaitResult = WAIT_OBJECT_0;
+  bool collectOk = true;
+  DWORD collectError = ERROR_OPERATION_ABORTED;
+  DWORD lastErr = 0;
+
+  std::function<void()> onWait;
+  std::function<void(OVERLAPPED*)> onIssue;
+  std::function<void()> onCancel;
+
+  int resetCalls = 0;
+  int issueCalls = 0;
+  int waitCalls = 0;
+  int cancelCalls = 0;
+  int cancelWaitCalls = 0;
+  int collectCalls = 0;
+
+  HANDLE seenPort = nullptr;
+  HANDLE seenControlEvent = nullptr;
+  HANDLE seenStopEvent = nullptr;
+  DWORD seenCode = 0;
+  DWORD seenWaitMs = 0;
+  DWORD seenCancelWaitMs = 0;
+  OVERLAPPED* seenIssueOv = nullptr;
+  OVERLAPPED* seenCancelOv = nullptr;
+  OVERLAPPED* seenCollectOv = nullptr;
+  HANDLE seenOvEvent = nullptr;
+
+  SerialControlApi api() {
+    return SerialControlApi{
+        this,
+        [](void* ctx, HANDLE ev) -> bool {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.resetCalls;
+          f.seenControlEvent = ev;
+          if (!f.resetOk) f.lastErr = f.resetError;
+          return f.resetOk;
+        },
+        [](void* ctx, HANDLE port, DWORD code, OVERLAPPED* ov) -> bool {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.issueCalls;
+          f.seenPort = port;
+          f.seenCode = code;
+          f.seenIssueOv = ov;
+          f.seenOvEvent = ov ? ov->hEvent : nullptr;
+          if (f.onIssue) f.onIssue(ov);
+          if (!f.issueOk) f.lastErr = f.issueError;
+          return f.issueOk;
+        },
+        [](void* ctx, HANDLE ev, HANDLE stop, DWORD timeout) -> DWORD {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.waitCalls;
+          f.seenControlEvent = ev;
+          f.seenStopEvent = stop;
+          f.seenWaitMs = timeout;
+          if (f.onWait) f.onWait();
+          if (f.waitResult == WAIT_FAILED) f.lastErr = f.waitError;
+          return f.waitResult;
+        },
+        [](void* ctx, HANDLE port, OVERLAPPED* ov) -> bool {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.cancelCalls;
+          f.seenPort = port;
+          f.seenCancelOv = ov;
+          if (f.onCancel) f.onCancel();
+          if (!f.cancelOk) f.lastErr = f.cancelError;
+          return f.cancelOk;
+        },
+        [](void* ctx, HANDLE ev, DWORD timeout) -> DWORD {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.cancelWaitCalls;
+          f.seenControlEvent = ev;
+          f.seenCancelWaitMs = timeout;
+          return f.cancelWaitResult;
+        },
+        [](void* ctx, HANDLE port, OVERLAPPED* ov) -> bool {
+          auto& f = *static_cast<FakeControlDriver*>(ctx);
+          ++f.collectCalls;
+          f.seenPort = port;
+          f.seenCollectOv = ov;
+          if (!f.collectOk) f.lastErr = f.collectError;
+          return f.collectOk;
+        },
+        [](void* ctx) -> DWORD { return static_cast<FakeControlDriver*>(ctx)->lastErr; },
+    };
+  }
+};
+
+HANDLE fakeHandle(uintptr_t v) { return reinterpret_cast<HANDLE>(v); }
+
+}  // namespace
+
+EDT_TEST(serial_control_constants_and_native_api_are_valid) {
+  const auto& native = edt::hal::detail::nativeSerialControlApi();
+  CHECK(native.context == nullptr);
+  CHECK(native.resetEvent != nullptr);
+  CHECK(native.issue != nullptr);
+  CHECK(native.waitControl != nullptr);
+  CHECK(native.cancel != nullptr);
+  CHECK(native.waitCancellation != nullptr);
+  CHECK(native.collect != nullptr);
+  CHECK(native.lastError != nullptr);
+  CHECK_EQ(edt::hal::detail::kControlWaitMs, DWORD{1000});
+  CHECK_EQ(edt::hal::detail::kControlCancelWaitMs, DWORD{1000});
+  CHECK_EQ(edt::hal::detail::kSetDtrIoctl,
+           DWORD{CTL_CODE(FILE_DEVICE_SERIAL_PORT, 9, METHOD_BUFFERED, FILE_ANY_ACCESS)});
+  CHECK_EQ(edt::hal::detail::kClearDtrIoctl,
+           DWORD{CTL_CODE(FILE_DEVICE_SERIAL_PORT, 10, METHOD_BUFFERED, FILE_ANY_ACCESS)});
+  CHECK_EQ(edt::hal::detail::kSetRtsIoctl,
+           DWORD{CTL_CODE(FILE_DEVICE_SERIAL_PORT, 12, METHOD_BUFFERED, FILE_ANY_ACCESS)});
+  CHECK_EQ(edt::hal::detail::kClearRtsIoctl,
+           DWORD{CTL_CODE(FILE_DEVICE_SERIAL_PORT, 13, METHOD_BUFFERED, FILE_ANY_ACCESS)});
+}
+
+EDT_TEST(serial_control_immediate_and_pending_success) {
+  const HANDLE port = fakeHandle(0x1100);
+  const HANDLE ctrlEv = fakeHandle(0x1200);
+  const HANDLE stopEv = fakeHandle(0x1300);
+  std::atomic<bool> stopping{false};
+
+  // Immediate synchronous completion skips wait/cancel/collect.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    drv.issueOk = true;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Succeeded);
+    CHECK_EQ(r.error, DWORD{0});
+    CHECK(!r.timedOut);
+    CHECK(!state.stuck.load());
+    CHECK_EQ(drv.resetCalls, 1);
+    CHECK_EQ(drv.issueCalls, 1);
+    CHECK_EQ(drv.waitCalls, 0);
+    CHECK_EQ(drv.cancelCalls, 0);
+    CHECK_EQ(drv.cancelWaitCalls, 0);
+    CHECK_EQ(drv.collectCalls, 0);
+    CHECK(drv.seenPort == port);
+    CHECK(drv.seenOvEvent == ctrlEv);
+    CHECK(drv.seenIssueOv == &state.overlapped);
+    CHECK_EQ(drv.seenCode, edt::hal::detail::kSetDtrIoctl);
+  }
+
+  // Pending completion waits up to 1 s, collects result, never cancels.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_OBJECT_0;
+    drv.collectOk = true;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kClearRtsIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Succeeded);
+    CHECK_EQ(r.error, DWORD{0});
+    CHECK(!r.timedOut);
+    CHECK(!state.stuck.load());
+    CHECK_EQ(drv.resetCalls, 1);
+    CHECK_EQ(drv.issueCalls, 1);
+    CHECK_EQ(drv.waitCalls, 1);
+    CHECK_EQ(drv.seenWaitMs, DWORD{1000});
+    CHECK(drv.seenStopEvent == stopEv);
+    CHECK_EQ(drv.cancelCalls, 0);
+    CHECK_EQ(drv.cancelWaitCalls, 0);
+    CHECK_EQ(drv.collectCalls, 1);
+    CHECK(drv.seenCollectOv == &state.overlapped);
+  }
+}
+
+EDT_TEST(serial_control_preflight_reset_and_issue_errors) {
+  const HANDLE port = fakeHandle(0x2100);
+  const HANDLE ctrlEv = fakeHandle(0x2200);
+  const HANDLE stopEv = fakeHandle(0x2300);
+
+  // Stopping preset returns Stopping with zero API calls.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{true};
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Stopping);
+    CHECK_EQ(r.error, DWORD{ERROR_OPERATION_ABORTED});
+    CHECK(!state.stuck.load());
+    CHECK_EQ(drv.resetCalls, 0);
+    CHECK_EQ(drv.issueCalls, 0);
+  }
+
+  // Invalid handles fail cleanly before any Win32 call.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    for (const auto& [p, c, s] : std::vector<std::tuple<HANDLE, HANDLE, HANDLE>>{
+             {nullptr, ctrlEv, stopEv},
+             {INVALID_HANDLE_VALUE, ctrlEv, stopEv},
+             {port, nullptr, stopEv},
+             {port, ctrlEv, nullptr}}) {
+      const auto r = edt::hal::detail::runSerialLineControl(
+          state, p, c, s, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+      CHECK(r.status == SerialControlStatus::Failed);
+      CHECK_EQ(r.error, DWORD{ERROR_INVALID_HANDLE});
+      CHECK(!state.stuck.load());
+    }
+    CHECK_EQ(drv.resetCalls, 0);
+    CHECK_EQ(drv.issueCalls, 0);
+  }
+
+  // ResetEvent error stops before issue.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    drv.resetOk = false;
+    drv.resetError = ERROR_ACCESS_DENIED;
+    std::atomic<bool> stopping{false};
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Failed);
+    CHECK_EQ(r.error, DWORD{ERROR_ACCESS_DENIED});
+    CHECK_EQ(drv.resetCalls, 1);
+    CHECK_EQ(drv.issueCalls, 0);
+    CHECK(!state.stuck.load());
+  }
+
+  // Immediate non-pending issue error (device gone) skips wait/cancel/collect.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    drv.issueOk = false;
+    drv.issueError = ERROR_GEN_FAILURE;
+    std::atomic<bool> stopping{false};
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kClearDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Failed);
+    CHECK_EQ(r.error, DWORD{ERROR_GEN_FAILURE});
+    CHECK_EQ(drv.issueCalls, 1);
+    CHECK_EQ(drv.waitCalls, 0);
+    CHECK_EQ(drv.cancelCalls, 0);
+    CHECK_EQ(drv.collectCalls, 0);
+    CHECK(!state.stuck.load());
+  }
+
+  // Immediate ERROR_OPERATION_ABORTED while stopping maps to Stopping.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_OPERATION_ABORTED;
+    drv.onIssue = [&](OVERLAPPED*) { stopping.store(true); };
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetRtsIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Stopping);
+    CHECK_EQ(r.error, DWORD{ERROR_OPERATION_ABORTED});
+    CHECK(!state.stuck.load());
+  }
+}
+
+EDT_TEST(serial_control_stop_timeout_wait_error_and_completion_wins) {
+  const HANDLE port = fakeHandle(0x3100);
+  const HANDLE ctrlEv = fakeHandle(0x3200);
+  const HANDLE stopEv = fakeHandle(0x3300);
+
+  // Stop interrupts pending wait; CancelIoEx finishes with ERROR_OPERATION_ABORTED -> Stopping, not stuck.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_OBJECT_0 + 1;
+    drv.onWait = [&] { stopping.store(true); };
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = false;
+    drv.collectError = ERROR_OPERATION_ABORTED;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Stopping);
+    CHECK_EQ(r.error, DWORD{ERROR_OPERATION_ABORTED});
+    CHECK(!r.timedOut);
+    CHECK(!state.stuck.load());
+    CHECK_EQ(drv.cancelCalls, 1);
+    CHECK_EQ(drv.cancelWaitCalls, 1);
+    CHECK_EQ(drv.seenCancelWaitMs, DWORD{1000});
+    CHECK_EQ(drv.collectCalls, 1);
+  }
+
+  // Completion wins over stop (CancelIoEx returns FALSE/ERROR_NOT_FOUND, collect succeeds).
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_OBJECT_0 + 1;
+    drv.onWait = [&] { stopping.store(true); };
+    drv.cancelOk = false;
+    drv.cancelError = ERROR_NOT_FOUND;
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = true;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Succeeded);
+    CHECK_EQ(r.error, DWORD{0});
+    CHECK(!state.stuck.load());
+  }
+
+  // Timeout + successful cancellation -> Failed(ERROR_OPERATION_ABORTED, timedOut=true), NOT stuck.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_TIMEOUT;
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = false;
+    drv.collectError = ERROR_OPERATION_ABORTED;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kClearRtsIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Failed);
+    CHECK_EQ(r.error, DWORD{ERROR_OPERATION_ABORTED});
+    CHECK(r.timedOut);
+    CHECK(!state.stuck.load());
+    CHECK_EQ(drv.cancelCalls, 1);
+    CHECK_EQ(drv.cancelWaitCalls, 1);
+    CHECK_EQ(drv.collectCalls, 1);
+  }
+
+  // Completion wins over timeout!
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_TIMEOUT;
+    drv.cancelOk = false;
+    drv.cancelError = ERROR_NOT_FOUND;
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = true;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetRtsIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Succeeded);
+    CHECK_EQ(r.error, DWORD{0});
+    CHECK(!r.timedOut);
+    CHECK(!state.stuck.load());
+  }
+
+  // WAIT_FAILED preserves waitError when cancellation aborts the I/O cleanly.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_FAILED;
+    drv.waitError = ERROR_INVALID_HANDLE;
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = false;
+    drv.collectError = ERROR_OPERATION_ABORTED;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Failed);
+    CHECK_EQ(r.error, DWORD{ERROR_INVALID_HANDLE});
+    CHECK(!r.timedOut);
+    CHECK(!state.stuck.load());
+  }
+
+  // WAIT_OBJECT_0 followed by non-incomplete driver error (device gone).
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_OBJECT_0;
+    drv.collectOk = false;
+    drv.collectError = ERROR_DEVICE_NOT_CONNECTED;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, ctrlEv, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Failed);
+    CHECK_EQ(r.error, DWORD{ERROR_DEVICE_NOT_CONNECTED});
+    CHECK(!state.stuck.load());
+  }
+}
+
+EDT_TEST(serial_control_stuck_forbids_reuse_and_survives_late_completion) {
+  const HANDLE port = fakeHandle(0x4100);
+  const HANDLE stopEv = fakeHandle(0x4300);
+
+  // 1) Timeout where CancelIoEx never finishes -> Stuck, state.stuck=true, collect skipped.
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_TIMEOUT;
+    drv.cancelWaitResult = WAIT_TIMEOUT;
+    const auto r1 = edt::hal::detail::runSerialLineControl(
+        state, port, fakeHandle(0x4200), stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r1.status == SerialControlStatus::Stuck);
+    CHECK_EQ(r1.error, DWORD{ERROR_IO_INCOMPLETE});
+    CHECK(r1.timedOut);
+    CHECK(state.stuck.load());
+    CHECK_EQ(drv.cancelCalls, 1);
+    CHECK_EQ(drv.cancelWaitCalls, 1);
+    CHECK_EQ(drv.collectCalls, 0);
+
+    // Sentinel written to overlapped must not be touched by any repeat call.
+    state.overlapped.Internal = 0xCAFEBABE;
+    FakeControlDriver repeat;
+    const auto r2 = edt::hal::detail::runSerialLineControl(
+        state, port, fakeHandle(0x4200), stopEv, stopping, edt::hal::detail::kClearDtrIoctl, repeat.api());
+    CHECK(r2.status == SerialControlStatus::Stuck);
+    CHECK_EQ(r2.error, DWORD{ERROR_IO_INCOMPLETE});
+    CHECK_EQ(repeat.resetCalls, 0);
+    CHECK_EQ(repeat.issueCalls, 0);
+    CHECK_EQ(repeat.waitCalls, 0);
+    CHECK_EQ(repeat.cancelCalls, 0);
+    CHECK_EQ(repeat.collectCalls, 0);
+    CHECK_EQ(state.overlapped.Internal, ULONG_PTR{0xCAFEBABE});
+
+    // Repeat call while stopping returns Stopping and STILL makes zero Win32 calls.
+    stopping.store(true);
+    const auto r3 = edt::hal::detail::runSerialLineControl(
+        state, port, fakeHandle(0x4200), stopEv, stopping, edt::hal::detail::kSetRtsIoctl, repeat.api());
+    CHECK(r3.status == SerialControlStatus::Stopping);
+    CHECK_EQ(r3.error, DWORD{ERROR_IO_INCOMPLETE});
+    CHECK_EQ(repeat.resetCalls, 0);
+    CHECK_EQ(repeat.issueCalls, 0);
+    CHECK(state.stuck.load());
+  }
+
+  // 2) Cancel during user stop never completes -> Stopping + stuck=true (so shutdown returns close_timeout).
+  {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = WAIT_OBJECT_0 + 1;
+    drv.onWait = [&] { stopping.store(true); };
+    drv.cancelWaitResult = WAIT_TIMEOUT;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, fakeHandle(0x4201), stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Stopping);
+    CHECK_EQ(r.error, DWORD{ERROR_IO_INCOMPLETE});
+    CHECK(!r.timedOut);
+    CHECK(state.stuck.load());
+    CHECK_EQ(drv.collectCalls, 0);
+  }
+
+  // 3) collect() returning ERROR_IO_INCOMPLETE marks stuck (both direct WAIT_OBJECT_0 and post-cancel).
+  for (DWORD waitRes : {DWORD{WAIT_OBJECT_0}, DWORD{WAIT_TIMEOUT}}) {
+    SerialControlState state;
+    FakeControlDriver drv;
+    std::atomic<bool> stopping{false};
+    drv.issueOk = false;
+    drv.issueError = ERROR_IO_PENDING;
+    drv.waitResult = waitRes;
+    drv.cancelWaitResult = WAIT_OBJECT_0;
+    drv.collectOk = false;
+    drv.collectError = ERROR_IO_INCOMPLETE;
+    const auto r = edt::hal::detail::runSerialLineControl(
+        state, port, fakeHandle(0x4202), stopEv, stopping, edt::hal::detail::kSetRtsIoctl, drv.api());
+    CHECK(r.status == SerialControlStatus::Stuck);
+    CHECK_EQ(r.error, DWORD{ERROR_IO_INCOMPLETE});
+    CHECK_EQ(r.timedOut, waitRes == WAIT_TIMEOUT);
+    CHECK(state.stuck.load());
+  }
+
+  // 4) Late asynchronous completion writes to retained heap OVERLAPPED & signals real event safely,
+  //    and state remains permanently stuck even after the late signal arrives.
+  {
+    struct Retained {
+      SerialControlState state;
+      HANDLE event = nullptr;
+      Retained() : event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+      ~Retained() {
+        if (event) CloseHandle(event);
+      }
+    };
+    auto shared = std::make_shared<Retained>();
+    CHECK(shared->event != nullptr);
+    std::atomic<bool> stopping{false};
+    std::thread lateDriver;
+    {
+      FakeControlDriver drv;
+      drv.issueOk = false;
+      drv.issueError = ERROR_IO_PENDING;
+      drv.waitResult = WAIT_TIMEOUT;
+      drv.cancelWaitResult = WAIT_TIMEOUT;
+      drv.onIssue = [&](OVERLAPPED* ov) {
+        auto keep = shared;
+        lateDriver = std::thread([keep, ov] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          ov->Internal = 0;
+          ov->InternalHigh = 0;
+          SetEvent(keep->event);
+        });
+      };
+      const auto r = edt::hal::detail::runSerialLineControl(
+          shared->state, port, shared->event, stopEv, stopping, edt::hal::detail::kSetDtrIoctl, drv.api());
+      CHECK(r.status == SerialControlStatus::Stuck);
+      CHECK(shared->state.stuck.load());
+    }
+    // Wait for the late driver completion after runSerialLineControl and its stack frame returned.
+    CHECK_EQ(WaitForSingleObject(shared->event, 2000), DWORD{WAIT_OBJECT_0});
+    lateDriver.join();
+    CHECK(shared->state.stuck.load());
+    // Even after the late completion signalled the event, state must never be reused.
+    FakeControlDriver afterLate;
+    const auto rAfter = edt::hal::detail::runSerialLineControl(
+        shared->state, port, shared->event, stopEv, stopping, edt::hal::detail::kClearDtrIoctl, afterLate.api());
+    CHECK(rAfter.status == SerialControlStatus::Stuck);
+    CHECK_EQ(afterLate.resetCalls, 0);
+    CHECK_EQ(afterLate.issueCalls, 0);
+  }
 }
 
 EDT_TEST_MAIN()

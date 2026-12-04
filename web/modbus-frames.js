@@ -1,8 +1,8 @@
 // modbus-frames.js: Modbus 帧记录 (docs/API.md §10 modbus.frame). 一次读取不等于一帧：
 // 帧边界只来自后端的 modbus.frame 事件。坏帧保留原始字节和原因；角色未判定时如实显示。
-import { $, el, fmtTime, onFrame } from './util.js';
+import { $, el, svgEl, fmtTime, onFrame, toast, downloadTextFile } from './util.js';
 import { S, on } from './state.js';
-import { FRAME_STATUS, ROLE_TEXT, fcHex } from './labels.js';
+import { FRAME_STATUS, ROLE_TEXT, UI_ICON_SHAPES, fcHex } from './labels.js';
 
 const KEEP = 2000; // frames kept in memory for all channels
 const SHOW = 500;  // rows shown for the selected channel
@@ -19,9 +19,12 @@ function node(f) {
   const [text, icon, tone] = FRAME_STATUS[f.status] || [String(f.status), '?', 'plain'];
   const meta = [ROLE_TEXT[f.role] || f.role, f.transactionId != null ? `TID ${f.transactionId}` : null, f.peerId].filter(Boolean).join(' · ');
   const summary = f.summary || (f.functionCode != null ? `单元 ${f.unitId} · ${fcHex(f.functionCode)}` : '');
+  const isRx = f.direction === 'rx';
   return el('li', { class: `frame fr ${tone}` },
     el('div', { class: 'frame-head' }, t,
-      el('span', { class: 'dir', text: f.direction === 'rx' ? '↓ RX' : '↑ TX' }),
+      el('span', { class: `dir ${isRx ? 'rx' : 'tx'}` },
+        svgEl('0 0 24 24', isRx ? UI_ICON_SHAPES.arrowDown : UI_ICON_SHAPES.arrowUp, 'svg-ico dir-ico'),
+        isRx ? 'RX' : 'TX'),
       el('span', { class: `status ${tone}` }, el('span', { class: 'ico', 'aria-hidden': 'true', text: icon }), text),
       el('span', { class: 'meta', text: meta }),
       el('span', { class: 'summary', text: summary })),
@@ -71,5 +74,21 @@ export function initModbusFrames() {
   });
   on('gap', () => push({ channelId: '*', timestampUs: nowUs(), notice: '事件缺口：期间的帧记录未补回' }));
   on('selection', rebuild);
+  const expBtn = $('btn-export-frames');
+  if (expBtn) {
+    expBtn.addEventListener('click', () => {
+      const rows = ring.filter(visible);
+      if (!rows.length) { toast('当前通道暂无 Modbus 帧记录'); return; }
+      const lines = rows.map((f) => {
+        if (f.notice) return `[${fmtTime(f.timestampUs)}] [NOTICE] ${f.notice}`;
+        const [text] = FRAME_STATUS[f.status] || [String(f.status)];
+        return `[${fmtTime(f.timestampUs)}] ${(f.direction || '').toUpperCase()} [${text}] ${f.summary || ''} | ${f.bytes || ''}${f.reason ? ` (${f.reason})` : ''}`;
+      });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      if (downloadTextFile(`linkscope-modbus-${stamp}.log`, lines.join('\r\n') + '\r\n')) {
+        toast(`已导出 ${lines.length} 条 Modbus 帧记录`);
+      }
+    });
+  }
   rebuild();
 }

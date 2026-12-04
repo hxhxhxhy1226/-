@@ -33,8 +33,11 @@ await mkdir(output, { recursive: true });
 const projectFile = path.join(output, 'browser-project.json');
 const steps = [];
 const pageErrors = [];
+const consoleErrors = [];
+const expectedHttpErrorStatuses = [];
+const cspViolations = [];
 const unexpectedRequests = [];
-let nativeServer, browser, page, tcpPeerServer, rttPeerServer, udpPeer, productVersion;
+let nativeServer, browser, page, tcpPeerServer, rttPeerServer, udpPeer, udpPeer2, productVersion;
 const sockets = new Set();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const checks = { serialPortsOpened: 0, actualExternalNetworkRequests: 0 };
@@ -109,14 +112,16 @@ async function addChannel(name, type, values) {
   return selectedId(name);
 }
 async function openSelected(id) {
-  await page.locator('#btn-primary').click();
+  const trigger = (await page.locator('#btn-primary').isVisible()) ? '#btn-primary' : '#btn-mob-conn';
+  await page.locator(trigger).click();
   await waitUntil(async () => (await runtimeOf(id)).state === 'running', 'Channel did not open');
-  await page.waitForFunction(() => document.querySelector('#btn-primary').textContent === '关闭');
+  await page.waitForFunction((sel) => /断开连接|关闭/.test(document.querySelector(sel).textContent), trigger);
 }
 async function closeSelected(id) {
-  await page.locator('#btn-primary').click();
+  const trigger = (await page.locator('#btn-primary').isVisible()) ? '#btn-primary' : '#btn-mob-conn';
+  await page.locator(trigger).click();
   await waitUntil(async () => (await runtimeOf(id)).state === 'stopped', 'Channel did not close');
-  await page.waitForFunction(() => document.querySelector('#btn-primary').textContent === '打开');
+  await page.waitForFunction((sel) => /建立连接|打开/.test(document.querySelector(sel).textContent), trigger);
 }
 async function send(encoding, data) {
   await page.locator(`input[name="send-enc"][value="${encoding}"]`).check();
@@ -162,6 +167,7 @@ async function contrast(theme) {
     for (const foreground of ['--text', '--text-2']) for (const background of ['--bg', '--panel', '--panel-2', '--sel']) pairs.push({ foreground, background, ratio: ratio(foreground, background), required: 4.5 });
     pairs.push({ foreground: '--on-accent', background: '--accent-bg', ratio: ratio('--on-accent', '--accent-bg'), required: 4.5 });
     for (const foreground of ['--ctl', '--accent']) for (const background of ['--panel', '--panel-2']) pairs.push({ foreground, background, ratio: ratio(foreground, background), required: 3 });
+    for (const foreground of ['--rtt-info', '--rtt-debug', '--rtt-warn', '--rtt-error', '--rtt-other']) pairs.push({ foreground, background: '--panel', ratio: ratio(foreground, '--panel'), required: 4.5 });
     return pairs.map((pair) => ({ ...pair, ratio: Number(pair.ratio.toFixed(3)) }));
   });
 }
@@ -181,7 +187,13 @@ try {
     nativeServer.once('exit', (code) => { clearTimeout(timer); reject(new Error(`Native server exited (${code})`)); });
   });
   browser = await chromium.launch({ executablePath: browserPath, headless: true });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, colorScheme: 'light' });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, colorScheme: 'light', acceptDownloads: true });
+  await context.addInitScript(() => {
+    window.__edtCspViolations = [];
+    window.addEventListener('securitypolicyviolation', (e) => {
+      window.__edtCspViolations.push(`${e.violatedDirective}:${e.blockedURI}`);
+    });
+  });
   const origin = new URL(launchUrl).origin;
   await context.route('**/*', (route) => {
     if (new URL(route.request().url()).origin !== origin) { unexpectedRequests.push('External request blocked'); return route.abort(); }
@@ -189,6 +201,13 @@ try {
   });
   page = await context.newPage();
   page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('console', (msg) => {
+    if (msg.type() !== 'error') return;
+    const text = msg.text();
+    const expectedIdx = expectedHttpErrorStatuses.findIndex((code) => text.includes(`status of ${code} (`));
+    if (expectedIdx >= 0) { expectedHttpErrorStatuses.splice(expectedIdx, 1); return; }
+    consoleErrors.push(text);
+  });
 
   await step('launch_exchange_snapshot_and_ready', async () => {
     await page.goto(launchUrl);
@@ -324,7 +343,7 @@ try {
     const [peer] = await acceptedRtt;
     const read = collect(peer);
     assert.equal((await runtimeOf(rttId)).endpoint.remotePort, rttPort);
-    await page.locator('#filter-channel').selectOption(rttId);
+    assert.equal(await page.locator('#filter-channel').inputValue(), rttId, 'clicking left channel card must directly switch terminal receive filter');
     assert.ok(await page.locator('input[name="term-view"][value="auto"]').isChecked());
     // Wait for the first receive at the UI before delivering the rest of 温, so
     // the TCP stack cannot coalesce this particular UTF-8 boundary into one event.
@@ -344,6 +363,7 @@ try {
     await page.waitForFunction(() => document.querySelector('#st-counters').textContent.includes('TX 5 B'));
     const counts = (await runtimeOf(rttId)).counters;
     assert.equal(counts.rxBytes, String(prefix.length + log.length)); assert.equal(counts.txBytes, '5');
+    expectedHttpErrorStatuses.push(501);
     const mb = await api(`/channels/${rttId}/modbus/requests`, 'POST', { unitId: 1, functionCode: 3, address: 0, quantity: 1, preview: true });
     assert.equal(mb.status, 501); assert.equal(mb.data.error.code, 'unsupported');
     await page.screenshot({ path: path.join(output, 'rtt-terminal-light.png') });
@@ -386,12 +406,38 @@ try {
     await page.locator('#send-data').fill('AP9B');
     await page.locator('#send-btn').click();
     await waitBytes(read2, Buffer.concat([Buffer.from('help\r\n', 'utf8'), Buffer.from([0, 255, 65])]));
+    // Clicking left channel card when filter was set to "全部通道" directly switches back to RTT receive view
+    assert.equal(await page.locator('#filter-channel').inputValue(), '');
+    await selectChannel('主控板 RTT');
+    assert.equal(await page.locator('#filter-channel').inputValue(), rttId);
+    for (const line of [
+      'I/SYS system initialized\r\n',
+      'D/PLATFORM app_system heartbeat\r\n',
+      'W/VOLT supply voltage warning\r\n',
+      'E/FLASH sector write failed\r\n',
+    ]) {
+      peer2.write(Buffer.from(line, 'utf8'));
+      await sleep(5);
+    }
+    await page.locator('#msglist .row.rx .bytes.rtt-error').filter({ hasText: 'E/FLASH' }).waitFor();
+    const lightColors = await page.evaluate(() => ['rtt-info', 'rtt-debug', 'rtt-warn', 'rtt-error', 'rtt-other'].map((cls) => {
+      const n = document.querySelector(`#msglist .row.rx .bytes.${cls}`);
+      return n ? getComputedStyle(n).color : null;
+    }));
+    assert.equal(lightColors.every(Boolean), true, 'all 5 RTT log level classes must render');
+    assert.equal(new Set(lightColors).size, 5, `expected 5 distinct light RTT colors, got ${JSON.stringify(lightColors)}`);
+    await page.screenshot({ path: path.join(output, 'rtt-terminal-light.png') });
     await page.emulateMedia({ colorScheme: 'dark' });
     await sleep(150);
+    const darkColors = await page.evaluate(() => ['rtt-info', 'rtt-debug', 'rtt-warn', 'rtt-error', 'rtt-other'].map((cls) => {
+      const n = document.querySelector(`#msglist .row.rx .bytes.${cls}`);
+      return n ? getComputedStyle(n).color : null;
+    }));
+    assert.equal(new Set(darkColors).size, 5, `expected 5 distinct dark RTT colors, got ${JSON.stringify(darkColors)}`);
     await page.screenshot({ path: path.join(output, 'rtt-terminal-dark.png') });
     await page.emulateMedia({ colorScheme: 'light' });
     await closeSelected(rttId);
-    return { unifiedAddChannelEntry: true, mode: 'bridge', rawBytesAtPeer: read().toString('hex'), splitUtf8Log: '温度 25°C', searchFiltered: true, editAndHistoryOk: true, eof: 'stopped', hardware: false };
+    return { unifiedAddChannelEntry: true, directChannelSwitchVerified: true, rttFiveLevelColorsVerified: true, mode: 'bridge', rawBytesAtPeer: read().toString('hex'), splitUtf8Log: '温度 25°C', searchFiltered: true, editAndHistoryOk: true, eof: 'stopped', hardware: false };
   });
 
   let udpId, udpPort;
@@ -440,6 +486,7 @@ try {
     await openSelected(receiveOnlyId);
     await page.locator('#send-data').fill('00 FF');
     await page.waitForFunction(() => document.querySelector('#send-reason').textContent.includes('只能接收'));
+    expectedHttpErrorStatuses.push(409);
     const rejected = await api(`/channels/${receiveOnlyId}/send`, 'POST', { encoding: 'hex', data: '00 FF' });
     assert.equal(rejected.status, 409); assert.equal(rejected.data.error.code, 'no_remote');
     const conflictId = await addChannel('UDP 冲突', 'udp', { 'ch-uaddr': '127.0.0.1', 'ch-uport': udpPort });
@@ -489,6 +536,7 @@ try {
     assert.match(await page.locator('#mb-result').innerText(), /非法数据地址/);
     responseMode = 'none'; await page.locator('#mb-timeout').fill('1000'); await page.locator('#mb-send').click();
     await waitUntil(() => modbusChunks.length === 3, 'Timeout request missing');
+    expectedHttpErrorStatuses.push(409);
     const locked = await api(`/channels/${modbusId}/send`, 'POST', { encoding: 'hex', data: '00 FF' });
     assert.equal(locked.status, 409); assert.equal(locked.data.error.code, 'modbus_busy');
     await page.waitForFunction(() => document.querySelector('#mb-result').textContent.includes('未收到匹配应答'));
@@ -612,6 +660,381 @@ try {
     return { cssViewport: '640×360', equivalentPhysicalViewport: '1280×720 at 200%', opened: true, independentPeerHex: '00FF410D0A', closed: true, nativeBrowserZoomUiTested: false };
   });
 
+  await step('v070_hex_newline_checksum_multisend_filesend_and_waveform', async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.emulateMedia({ colorScheme: 'light' });
+    await selectChannel('回环 TCP 客户端');
+    await showView('terminal');
+    const beforeAccept = accepted.length;
+    await openSelected(clientId);
+    await waitUntil(() => accepted.length === beforeAccept + 1, 'v0.7.0 TCP peer did not accept');
+    const peer = accepted.at(-1);
+    let rxBuf = Buffer.alloc(0);
+    peer.on('data', (chunk) => { rxBuf = Buffer.concat([rxBuf, Buffer.from(chunk)]); });
+    const resetRx = () => { rxBuf = Buffer.alloc(0); };
+    const waitExactRx = async (expected) => {
+      await waitUntil(() => rxBuf.length >= expected.length, `Expected ${expected.length} bytes, got ${rxBuf.length}`);
+      assert.deepEqual(rxBuf.subarray(0, expected.length), expected);
+    };
+
+    // 1. Full-mode newline (Hex + CRLF) + Sum8 (skip 2B) + empty input rule
+    await page.locator('input[name="send-enc"][value="hex"]').check();
+    assert.equal(await page.locator('#send-newline').isDisabled(), false, '#send-newline must be enabled in Hex mode');
+    await page.locator('#send-newline').selectOption('crlf');
+    await page.locator('#send-checksum').selectOption('sum8');
+    await page.locator('#send-cs-skip').selectOption('2');
+    await page.locator('#send-data').fill('');
+    await page.waitForFunction(() => document.querySelector('#send-btn').getAttribute('aria-disabled') === 'true');
+    resetRx();
+    await page.locator('#send-data').fill('AA 55 C9 01 01');
+    await page.locator('#send-btn').click();
+    await waitExactRx(Buffer.from([0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcb, 0x0d, 0x0a]));
+    await page.locator('#send-newline').selectOption('');
+
+    // 2. Multi-send panel: fill 2 slots, single send, checked sequence, paging & project sync
+    await page.locator('input[name="send-mode"][value="multi"]').check();
+    await page.locator('#cmp-pane-multi').waitFor({ state: 'visible' });
+    await page.locator('#ms-checksum').check();
+    await page.locator('#ms-chk-0').check();
+    await page.locator('#ms-name-0').fill('查状态');
+    await page.locator('#ms-data-0').fill('AA 55 C9 01 01');
+    await page.locator('#ms-chk-1').check();
+    await page.locator('#ms-name-1').fill('切模式');
+    await page.locator('#ms-data-1').fill('AA 55 C5 01 01');
+    await page.locator('#ms-period').fill('25');
+
+    resetRx();
+    await page.locator('#ms-send-0').click();
+    await waitExactRx(Buffer.from([0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcb]));
+
+    resetRx();
+    await page.locator('#ms-once').click();
+    await waitExactRx(Buffer.from([0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcb, 0xaa, 0x55, 0xc5, 0x01, 0x01, 0xc7]));
+
+    await page.locator('#ms-add').click();
+    await page.waitForFunction(() => document.querySelector('#ms-page').textContent.includes('2 / 2'));
+    await page.locator('#ms-name-0').fill('第2页指令');
+    await page.locator('#ms-data-0').fill('AA 55 01');
+    await page.locator('#ms-prev').click();
+    await page.waitForFunction(() => document.querySelector('#ms-page').textContent.includes('1 / 2'));
+    await page.locator('#ms-sync').click();
+    await page.waitForFunction(() => document.querySelector('#ms-note').textContent.includes('已同步'));
+    await page.screenshot({ path: path.join(output, 'multisend-light.png') });
+
+    // 2b. Numeric shortcuts (main digit, blocked non-digit End, Alt+digit while input focused)
+    await page.locator('#ms-keys').check();
+    await page.locator('#ms-sync').click();
+    await page.waitForFunction(() => document.querySelector('#ms-note').textContent.includes('已同步'));
+    resetRx();
+    await page.locator('#msglist').focus();
+    await page.keyboard.press('End'); // non-digit navigation key must NOT send
+    await sleep(60);
+    assert.equal(rxBuf.length, 0, 'End key must not trigger numeric shortcut');
+    await page.keyboard.press('0');
+    await waitExactRx(Buffer.from([0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcb]));
+    resetRx();
+    await page.locator('#ms-data-0').focus();
+    await page.keyboard.press('Alt+1');
+    await waitExactRx(Buffer.from([0xaa, 0x55, 0xc5, 0x01, 0x01, 0xc7]));
+    await page.locator('#ms-keys').uncheck();
+
+    // 2c. Real multi-send loop, readonly-while-running, stop, and frameOpts stop
+    resetRx();
+    await page.locator('#ms-loop').click();
+    await waitUntil(() => page.locator('#ms-data-0').isDisabled(), 'slot inputs must be readonly/disabled while looping');
+    await waitUntil(() => rxBuf.length >= 24, 'multi loop did not transmit multiple rounds');
+    await page.locator('#ms-stop').click();
+    await waitUntil(async () => !(await page.locator('#ms-data-0').isDisabled()), 'stopping loop did not re-enable inputs');
+    const stoppedBytes = rxBuf.length;
+    await sleep(120);
+    assert.equal(rxBuf.length, stoppedBytes, 'stopped multi loop continued transmitting');
+    // Changing frame option (#send-newline) stops an active multi loop
+    await page.locator('#ms-loop').click();
+    await waitUntil(() => page.locator('#ms-data-0').isDisabled(), 'second multi loop did not start');
+    await page.locator('#send-newline').selectOption('lf');
+    await waitUntil(() => page.locator('#ms-stop').isDisabled(), 'changing frame options must stop multi loop');
+    await page.locator('#send-newline').selectOption('');
+
+    // 2d. Real JSON download, modify locally, upload import, and verify persistence after reload
+    const [msDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('#ms-export').click(),
+    ]);
+    const exportedJsonPath = path.join(output, 'exported-multisend.json');
+    await msDownload.saveAs(exportedJsonPath);
+    const exportedObj = JSON.parse(await readFile(exportedJsonPath, 'utf8'));
+    assert.equal(exportedObj.schema, 'edt.multiSend.v1');
+    assert.equal(exportedObj.multiSend.pages.length, 2);
+    assert.equal(exportedObj.multiSend.pages[0][0].data, 'AA 55 C9 01 01');
+    await page.locator('#ms-data-0').fill('FF EE');
+    await page.locator('#ms-import').setInputFiles(exportedJsonPath);
+    await page.waitForFunction(() => document.querySelector('#ms-note').textContent.includes('已导入并同步'));
+    await page.reload();
+    await page.waitForFunction(async () => (await import('/state.js')).S.sync === 'ready');
+    await selectChannel('回环 TCP 客户端');
+    await page.locator('input[name="send-mode"][value="multi"]').check();
+    await page.locator('#cmp-pane-multi').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#ms-data-0').inputValue(), 'AA 55 C9 01 01');
+    assert.match(await page.locator('#ms-page').innerText(), /1 \/ 2/);
+
+    // 3. File packetized send: full 300 B in 128 B chunks + mid-transfer stop exact byte stream
+    await page.locator('input[name="send-mode"][value="file"]').check();
+    await page.locator('#cmp-pane-file').waitFor({ state: 'visible' });
+    const binPayload = Buffer.alloc(300);
+    for (let i = 0; i < binPayload.length; i++) binPayload[i] = (i * 7 + 3) & 0xff;
+    await page.locator('#fs-file').setInputFiles({
+      name: 'firmware-test.bin',
+      mimeType: 'application/octet-stream',
+      buffer: binPayload,
+    });
+    await page.locator('#fs-size').selectOption('128');
+    await page.locator('#fs-delay').fill('5');
+    resetRx();
+    await page.locator('#fs-start').click();
+    await waitExactRx(binPayload);
+    await page.waitForFunction(() => document.querySelector('#fs-note').textContent.includes('文件发送完成'));
+    await page.screenshot({ path: path.join(output, 'filesend-light.png') });
+
+    // 3b. File mid-transfer stop: 1024 B in 64 B chunks with 45 ms delay -> stop preserves exact packet prefix
+    const stopPayload = Buffer.alloc(1024);
+    for (let i = 0; i < stopPayload.length; i++) stopPayload[i] = (i * 13 + 5) & 0xff;
+    await page.locator('#fs-file').setInputFiles({
+      name: 'stop-test.bin',
+      mimeType: 'application/octet-stream',
+      buffer: stopPayload,
+    });
+    await page.locator('#fs-size').selectOption('64');
+    await page.locator('#fs-delay').fill('45');
+    resetRx();
+    await page.locator('#fs-start').click();
+    await waitUntil(() => rxBuf.length >= 64, 'first file packet did not arrive before stop');
+    await page.locator('#fs-stop').click();
+    await page.waitForFunction(() => document.querySelector('#fs-note').textContent.includes('已停止文件发送'));
+    await sleep(160);
+    assert.ok(rxBuf.length >= 64 && rxBuf.length < stopPayload.length, `expected partial transfer, got ${rxBuf.length}`);
+    assert.equal(rxBuf.length % 64, 0, 'stopped file transfer must end on an exact packet boundary');
+    assert.deepEqual(rxBuf, stopPayload.subarray(0, rxBuf.length));
+
+    // Restore single mode and clear checksum option
+    await page.locator('input[name="send-mode"][value="single"]').check();
+    await page.locator('#send-checksum').selectOption('');
+
+    // 4. VOFA+ Waveform oscilloscope: FireWater + Canvas pixels + Theme redraw + Zoom/Pan/Crosshair + Quick Tune target isolation + CustomFrame + CSV download + JustFloat + UDP source isolation
+    await showView('waveform');
+    await page.locator('#wf-channel').selectOption(clientId);
+    await page.locator('#wf-proto').selectOption('firewater');
+    await page.locator('#wf-clear').click();
+
+    const fwLines = [
+      'System boot OK\r\n',
+      'temp=24.5, pwm=400\r\n',
+      'temp=25.1, pwm=510\r\n',
+      'temp=25.8, pwm=580\r\n',
+      'temp=26.25, pwm=620\r\n',
+    ];
+    for (const line of fwLines) peer.write(Buffer.from(line, 'utf8'));
+    await waitUntil(async () => page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().sampleCount >= 4),
+      'FireWater waveform did not receive 4 valid samples');
+    const fwSnap = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot());
+    assert.equal(fwSnap.channelCount, 2);
+    assert.equal(fwSnap.channels[0].name, 'temp');
+    assert.equal(fwSnap.channels[0].latest, 26.25);
+    assert.equal(fwSnap.channels[1].name, 'pwm');
+    assert.equal(fwSnap.channels[1].latest, 620);
+    assert.match(fwSnap.csv, /sample_index,timestamp_ms,temp,pwm/);
+    await page.waitForFunction(() => document.querySelector('#wf-legend').textContent.includes('26.25') && document.querySelector('#wf-legend').textContent.includes('620'));
+
+    // Verify Canvas actually drew non-uniform pixels (grid + curves)
+    const sampleCanvas = () => page.evaluate(() => {
+      const c = document.getElementById('wf-canvas');
+      const ctx = c.getContext('2d');
+      const img = ctx.getImageData(0, 0, c.width, c.height).data;
+      const colors = new Set();
+      for (let i = 0; i < img.length; i += 64) colors.add(`${img[i]},${img[i + 1]},${img[i + 2]}`);
+      return { width: c.width, height: c.height, distinctColors: colors.size, cornerRgb: `${img[0]},${img[1]},${img[2]}` };
+    });
+    const lightCanvas = await sampleCanvas();
+    assert.ok(lightCanvas.distinctColors >= 4, `expected real rendered curves/grid, got ${lightCanvas.distinctColors} colors`);
+
+    // Pause blocks new points, resume accepts them
+    await page.locator('#wf-pause').click();
+    peer.write(Buffer.from('temp=99.0, pwm=999\r\n', 'utf8'));
+    await sleep(120);
+    const pausedCount = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().sampleCount);
+    assert.equal(pausedCount, 4, 'paused waveform must not ingest incoming points');
+    await page.locator('#wf-pause').click();
+
+    // Crosshair hover + drag pan + wheel zoom
+    const canvasBox = await page.locator('#wf-canvas').boundingBox();
+    await page.mouse.move(canvasBox.x + canvasBox.width * 0.6, canvasBox.y + canvasBox.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(canvasBox.x + canvasBox.width * 0.75, canvasBox.y + canvasBox.height * 0.5);
+    await page.mouse.up();
+    await page.mouse.wheel(0, -120);
+    const zoomedWin = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().windowPoints);
+    assert.ok(zoomedWin < 500, 'wheel zoom-in must shrink windowPoints');
+
+    // Fixed listener A (clientId) while selected send channel is B (udpId): quick-tune MUST transmit to B only!
+    await selectChannel('回环 UDP');
+    await showView('waveform');
+    await page.waitForFunction(() => document.querySelector('#wf-tx-target').textContent.includes('回环 UDP'));
+    resetRx();
+    const udpRecvQuick = receiveUdp();
+    await page.locator('#wf-tx-enc').selectOption('hex');
+    await page.locator('#wf-tx-data').fill('AA 55 99');
+    await page.locator('#wf-tx-send').click();
+    const udpQuick = await udpRecvQuick;
+    assert.deepEqual(udpQuick.bytes, Buffer.from([0xaa, 0x55, 0x99]));
+    await sleep(80);
+    assert.equal(rxBuf.length, 0, 'quick-tune sent to selected channel B must NOT transmit to fixed listener A');
+    assert.equal(await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().effectiveChannelId), clientId);
+
+    // Light & Dark waveform screenshots + verify real theme redraw changed canvas background pixel
+    await page.screenshot({ path: path.join(output, 'waveform-light.png') });
+    await page.locator('#btn-theme').click(); // switches light -> dark and emits themeChanged
+    await sleep(200);
+    const darkCanvas = await sampleCanvas();
+    assert.notEqual(darkCanvas.cornerRgb, lightCanvas.cornerRgb, 'dark theme switch must redraw waveform canvas palette');
+    await page.screenshot({ path: path.join(output, 'waveform-dark.png') });
+    await page.locator('#btn-theme').click(); // switches back dark -> light
+    await sleep(120);
+
+    // 4b. CustomFrame UI strict error, scale=0, real TCP streaming & actual CSV file download
+    await selectChannel('回环 TCP 客户端');
+    await showView('waveform');
+    await page.locator('#wf-channel').selectOption(clientId);
+    await page.locator('#wf-proto').selectOption('custom');
+    await page.locator('#wf-custom-bar').waitFor({ state: 'visible' });
+    await page.locator('#wf-cf-header').fill('ZZ');
+    await page.waitForFunction(() => !document.querySelector('#wf-cf-error').hidden && document.querySelector('#wf-cf-error').textContent.length > 0);
+    await page.locator('#wf-cf-header').fill('AA 55');
+    await page.locator('#wf-cf-len').fill('6');
+    await page.locator('#wf-cf-cs').selectOption('sum8');
+    await page.locator('#wf-cf-cs-skip').fill('2');
+    // Configure field 0 (offset 2, uint8, scale 0) and add field 1 (offset 3, uint16_le, scale 0.1)
+    const cfRows = page.locator('#wf-cf-fields .wf-cf-row');
+    await cfRows.nth(0).locator('input[aria-label*="偏移"]').fill('2');
+    await cfRows.nth(0).locator('select[aria-label*="类型"]').selectOption('uint8');
+    await cfRows.nth(0).locator('input[aria-label*="缩放"]').fill('0');
+    if (await cfRows.count() < 2) await page.locator('#wf-cf-add').click();
+    await cfRows.nth(1).locator('input[aria-label*="偏移"]').fill('3');
+    await cfRows.nth(1).locator('select[aria-label*="类型"]').selectOption('uint16_le');
+    await cfRows.nth(1).locator('input[aria-label*="缩放"]').fill('0.1');
+    await page.waitForFunction(() => document.querySelector('#wf-cf-error').hidden);
+    await page.locator('#wf-clear').click();
+    // Send 1 bad-checksum frame + 2 valid frames: AA 55 C9 01 01 CB (bad: CC), AA 55 C5 02 01 C8
+    peer.write(Buffer.from([
+      0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcc, // bad sum8 -> dropped
+      0xaa, 0x55, 0xc9, 0x01, 0x01, 0xcb, // valid -> [0, 25.7]
+      0xaa, 0x55, 0xc5, 0x02, 0x01, 0xc8, // valid -> [0, 25.8]
+    ]));
+    await waitUntil(async () => page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().sampleCount >= 2),
+      'CustomFrame did not decode 2 valid frames');
+    const cfSnap = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot());
+    assert.equal(cfSnap.sampleCount, 2);
+    assert.equal(cfSnap.channels[0].latest, 0, 'scale=0 must evaluate to exact 0');
+    assert.ok(Math.abs(cfSnap.channels[1].latest - 25.8) < 1e-6);
+    const [csvDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('#wf-export').click(),
+    ]);
+    const csvPath = path.join(output, 'waveform-export.csv');
+    await csvDownload.saveAs(csvPath);
+    const csvDisk = await readFile(csvPath, 'utf8');
+    assert.match(csvDisk, /sample_index,timestamp_ms/);
+    assert.match(csvDisk, /25\.8/);
+
+    // 4c. JustFloat binary IEEE-754 float32 LE + 00 00 80 7F tail
+    await page.locator('#wf-proto').selectOption('justfloat');
+    await page.locator('#wf-clear').click();
+    const makeJf = (arr) => {
+      const b = Buffer.alloc(arr.length * 4 + 4);
+      arr.forEach((v, i) => b.writeFloatLE(v, i * 4));
+      Buffer.from([0x00, 0x00, 0x80, 0x7f]).copy(b, arr.length * 4);
+      return b;
+    };
+    const jfStream = Buffer.concat([
+      Buffer.from([0xde, 0xad, 0x00, 0x00, 0x80, 0x7f]), // misaligned garbage tail
+      makeJf([NaN, 1.0]), // bad NaN frame
+      makeJf([1.5, -2.25, 3.75]),
+      makeJf([2.0, -1.5, 4.25]),
+    ]);
+    peer.write(jfStream.subarray(0, 11));
+    await sleep(25);
+    peer.write(jfStream.subarray(11));
+    await waitUntil(async () => page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().sampleCount >= 2),
+      'JustFloat waveform did not decode 2 frames');
+    const jfSnap = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot());
+    assert.equal(jfSnap.channelCount, 3);
+    assert.deepEqual(jfSnap.channels.map((c) => c.latest), [2.0, -1.5, 4.25]);
+
+    // 4d. UDP source isolation: two independent UDP endpoints send interleaved fragmented lines
+    await page.locator('#wf-channel').selectOption(udpId);
+    await page.locator('#wf-proto').selectOption('firewater');
+    await page.locator('#wf-clear').click();
+    udpPeer2 = dgram.createSocket('udp4');
+    udpPeer2.bind(0, '127.0.0.1');
+    await once(udpPeer2, 'listening');
+    const udpSend2 = (bytes) => new Promise((res, rej) => udpPeer2.send(bytes, udpPort, '127.0.0.1', (e) => e ? rej(e) : res()));
+    await udpSend(Buffer.from('u=12.', 'utf8'), udpPort);
+    await udpSend2(Buffer.from('u=34.', 'utf8'));
+    await sleep(30);
+    await udpSend(Buffer.from('5\r\n', 'utf8'), udpPort);
+    await udpSend2(Buffer.from('5\r\n', 'utf8'));
+    await waitUntil(async () => page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot().sampleCount >= 2),
+      'UDP source-isolated FireWater frames did not arrive');
+    const udpWfSnap = await page.evaluate(async () => (await import('/waveform.js')).getWaveformSnapshot());
+    assert.equal(udpWfSnap.sampleCount, 2);
+    assert.equal(udpWfSnap.channels[0].min, 12.5);
+    assert.equal(udpWfSnap.channels[0].max, 34.5);
+
+    // 5. Narrow viewports (640×720 and 640×360) overflow & reachability audit for all new v0.7.0 panels
+    const checkNoHorizontalOverflow = async (label) => {
+      const m = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth }));
+      assert.ok(m.scrollWidth <= m.width, `${label} horizontal overflow: ${m.scrollWidth} > ${m.width}`);
+    };
+    for (const vp of [{ width: 640, height: 720, tag: '640x720' }, { width: 640, height: 360, tag: '640x360' }]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await showView('waveform');
+      await page.locator('#wf-proto').selectOption('custom');
+      await page.locator('#wf-custom-bar').waitFor({ state: 'visible' });
+      await sleep(80);
+      await checkNoHorizontalOverflow(`waveform-custom-${vp.tag}`);
+      assert.ok(await page.locator('#wf-pause').isVisible());
+      assert.ok(await page.locator('#wf-tx-send').isVisible());
+      if (vp.tag === '640x720') await page.screenshot({ path: path.join(output, 'waveform-narrow.png') });
+
+      await showView('terminal');
+      await page.locator('input[name="send-mode"][value="multi"]').check();
+      await page.locator('#cmp-pane-multi').waitFor({ state: 'visible' });
+      await sleep(80);
+      await checkNoHorizontalOverflow(`multisend-${vp.tag}`);
+      assert.ok(await page.locator('#ms-once').isVisible());
+      if (vp.tag === '640x720') await page.screenshot({ path: path.join(output, 'multisend-narrow.png') });
+
+      await page.locator('input[name="send-mode"][value="file"]').check();
+      await page.locator('#cmp-pane-file').waitFor({ state: 'visible' });
+      await sleep(80);
+      await checkNoHorizontalOverflow(`filesend-${vp.tag}`);
+      assert.ok(await page.locator('#fs-start').isVisible());
+    }
+    await page.locator('input[name="send-mode"][value="single"]').check();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await selectChannel('回环 TCP 客户端');
+    await closeSelected(clientId);
+    return {
+      hexCrlfSum8Verified: 'AA55C90101CB0D0A',
+      multiSendCheckedLoopStopShortcutsAndJsonRoundtripVerified: true,
+      fileSendFullAndMidStopExactBytesVerified: true,
+      fireWaterChannels: 2,
+      justFloatChannels: 3,
+      customFrameScaleZeroAndCsvDownloadVerified: true,
+      quickTuneTargetIsolationVerified: true,
+      udpSourceIsolationVerified: true,
+      narrowPanelsNoOverflow: ['640x720', '640x360'],
+    };
+  });
+
   await step('native_project_save_load_and_no_automatic_reopen', async () => {
     await page.setViewportSize({ width: 1280, height: 720 }); await page.emulateMedia({ colorScheme: 'light' });
     for (const [name, id] of [['回环 TCP 服务器', listenerId], ['回环 UDP', udpId], ['UDP 只收', receiveOnlyId], ['Modbus 回环', modbusId]]) {
@@ -629,6 +1052,9 @@ try {
     assert.deepEqual(savedRtt.settings, { mode: 'bridge', host: '127.0.0.1', port: rttPort, connectTimeoutMs: 3000 });
     assert.equal(saved.filters.length, 1);
     assert.equal(saved.presets.length, 1);
+    assert.ok(saved.multiSend && saved.multiSend.pages.length === 2);
+    assert.equal(saved.multiSend.pages[0][0].name, '查状态');
+    assert.equal(saved.multiSend.pages[0][0].data, 'AA 55 C9 01 01');
     assert.ok(saved.uiState.selectedChannelId);
     assert.ok(!/token|ticket|instanceId|rxBytes|requestAdu|bytesWritten/.test(JSON.stringify(saved)));
     assert.equal((await snapshot()).dirty, false);
@@ -643,9 +1069,14 @@ try {
   });
 
   await step('offline_resources_and_no_browser_errors', async () => {
-    assert.deepEqual(pageErrors, []); assert.deepEqual(unexpectedRequests, []);
+    const pageCsp = await page.evaluate(() => window.__edtCspViolations || []);
+    cspViolations.push(...pageCsp);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(cspViolations, []);
+    assert.deepEqual(unexpectedRequests, []);
     assert.equal(checks.serialPortsOpened, 0);
-    return { pageErrors: 0, externalRequests: 0, hardwareSerialPortsOpened: 0 };
+    return { pageErrors: 0, consoleErrors: 0, cspViolations: 0, externalRequests: 0, hardwareSerialPortsOpened: 0 };
   });
 } catch (error) {
   console.error(redact(error.message));
@@ -653,6 +1084,7 @@ try {
 } finally {
   for (const socket of sockets) socket.destroy();
   if (udpPeer) udpPeer.close();
+  if (udpPeer2) udpPeer2.close();
   if (rttPeerServer) await new Promise((resolve) => rttPeerServer.close(resolve));
   if (tcpPeerServer) await new Promise((resolve) => tcpPeerServer.close(resolve));
   await browser?.close();
