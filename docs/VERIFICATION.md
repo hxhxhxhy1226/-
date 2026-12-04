@@ -1,5 +1,17 @@
 # 开发与验证记录
 
+## 0.8.1 · 去除顶部冗余通道下拉、压缩发送区布局、一键收起与高密度日志视口
+
+2026-12-04 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2、Node.js `v24.16.0`、Google Chrome `158.0.8127.108`）上完成终端工具栏与底部发送栏高密度空间优化及全量自动化回归。
+
+| 优化项 | 实际实现与验证结果 |
+|---|---|
+| 去除顶部冗余通道下拉 | 移除原 `#filter-channel` 通道下拉框，在多通道（≥ 2）时替换为单键切换胶囊 `#btn-all-channels`（「全部通道」）；点击左侧通道卡片即刻直切单通道接收与发送视图，点击「全部通道」可随时切换回混排视图。 |
+| 压缩发送栏并支持一键收起 | 合并原两行发送选项头为单行紧凑 `.cmp-top`（模式切换 + 编码/换行/校验/预设/内联循环 + 字节计数 + `#btn-cmp-fold` 收起按钮），单行省略展示 Hex 预览与状态结果，紧缩多条/文件发送面板行距与分页按钮宽度，同步收紧日志表头与行高（`27 px` 行高）。在 `1280×720` 下单条发送栏高 `≤ 145 px`，点击「收起」后折叠至 `≤ 56 px` 并使 `#msglist` 可视高度直接扩大 `≥ 55 px`；在 `1440×900` 下多条发送栏高 `≤ 290 px`，`640×720` 与 `640×360`（200% 等效）横向溢出 `0 px`。 |
+| 全量自动化回归与视觉核查 | C++ CTest **10/10 套件通过**（250 用例、11,603 项检查，0 失败）；Node 前端全量回归 **132/132 通过**（`test_web` 21 + `test_file_send` 63 + `test_waveform` 33 + `test_send_workflow` 15，0 失败）；真实 Chrome E2E `tools/test_browser.mjs` **19/19 步骤通过**（报告位于 `build-release/browser-verification-0.8.1/results.json`，0 页面异常、0 非预期控制台报错、0 CSP 违规、0 外部网络请求），人工复核 `rtt-terminal-dark.png`、`multisend-light.png` 与 `reflow-200-dark.png` 排版清晰、无遮挡错位。 |
+
+便携交付目录与校验留档：`release/EmbeddedDebugTerminal-0.8.1-win64/`、`release/EmbeddedDebugTerminal-0.8.1-win64.zip`、`release/SHA256SUMS-0.8.1.txt`、`release/PACKAGE_VERIFICATION-0.8.1.json`。
+
 ## 0.8.0 · 左侧通道一键直切接收视图与 J-Link RTT 日志等级五色高亮
 
 2026-12-04 在 Windows 11 x64（MinGW-w64 GCC 13.1.0、CMake 4.2.2、Ninja 1.13.2、Node.js `v24.16.0`、Google Chrome `158.0.8127.108`）上按用户需求与《项目开发流程规范文档》完成左侧通道交互直切优化、J-Link RTT 接收日志按前缀等级五色区分高亮及全量软件自动化回归。

@@ -7,9 +7,10 @@ import { track, isWaiting, reconcile, writtenText } from './ops.js';
 import { selectedPeer } from './channels.js';
 import { buildFramePayload, CHECKSUM_LABEL } from './checksum.js';
 
+const FOLD_KEY = 'edt.composerFolded';
 const results = new Map(), history = [];
 let historyIndex = -1, draft = null, activeSubmission = null, submissionSeq = 0, loopTask = null, currentMode = 'single';
-let automationTask = null, resultEpoch = S.projectEpoch;
+let automationTask = null, resultEpoch = S.projectEpoch, composerFolded = false;
 const submissionLive = (sub) => !!sub && S.projectEpoch === sub.epoch && S.instanceId === sub.instanceId;
 const isPosting = () => submissionLive(activeSubmission);
 const busyChanged = () => emit('sendBusy', isPosting() || !!automationTask?.active);
@@ -60,9 +61,11 @@ const refresh = onFrame(() => {
   $('send-data').placeholder = { hex: 'Hex 字节，例如 AA 55 C9 01 01', text: 'UTF-8 文本，例如 help', base64: '标准 Base64，例如 AQMA' }[encoding()];
   const tags = [st.input.checksumBytes?.length ? `校验 ${toHex(st.input.checksumBytes)}` : '',
     st.input.newlineBytes?.length ? `帧尾 ${toHex(st.input.newlineBytes)}` : ''].filter(Boolean);
+  const previewText = st.input.error ? `✕ ${st.input.error}，不会发送任何字节` :
+    `最终 ${b.length} 字节${tags.length ? `（${tags.join(' + ')}）` : ''}：${b.length ? toHex(b, 64) + (b.length > 64 ? ' …' : '') : '（空）'}`;
   $('send-preview').classList.toggle('bad', !!st.input.error);
-  setText($('send-preview'), st.input.error ? `✕ ${st.input.error}，不会发送任何字节` :
-    `最终 ${b.length} 字节${tags.length ? `（${tags.join(' + ')}）` : ''}：${b.length ? toHex(b, 64) + (b.length > 64 ? ' …' : '') : '（空）'}`);
+  setText($('send-preview'), previewText);
+  $('send-preview').title = previewText;
   setText($('send-byte-info'), st.input.error ? '格式错误' : `${b.length} 字节`);
   $('send-btn').setAttribute('aria-disabled', String(!!st.reason));
   $('send-preview').hidden = currentMode !== 'single';
@@ -229,12 +232,31 @@ export async function dispatchRawSend(channelId, bytes, { peerId = null, wait = 
   return sendRawBytes(bytes, { target: { channelId, peerId }, wait });
 }
 
+function setComposerFolded(folded, persist = false) {
+  composerFolded = !!folded;
+  const cmp = $('composer');
+  if (cmp) cmp.classList.toggle('folded', composerFolded);
+  const btn = $('btn-cmp-fold');
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(!composerFolded));
+    btn.title = composerFolded ? '展开发送区' : '收起发送区以增大数据显示空间';
+  }
+  setText($('btn-cmp-fold-text'), composerFolded ? '展开' : '收起');
+  if (persist) {
+    try {
+      if (composerFolded) localStorage.setItem(FOLD_KEY, '1');
+      else localStorage.removeItem(FOLD_KEY);
+    } catch { /* storage disabled */ }
+  }
+}
+
 export function switchSendMode(mode) {
   currentMode = mode;
+  if (composerFolded) setComposerFolded(false, true);
   for (const r of document.querySelectorAll('input[name="send-mode"]')) r.checked = r.value === mode;
   for (const k of ['single', 'multi', 'file']) if ($(`cmp-pane-${k}`)) $(`cmp-pane-${k}`).hidden = k !== mode;
   if ($('cmp-single-tools')) $('cmp-single-tools').hidden = mode === 'file';
-  for (const id of ['send-enc-seg', 'send-preset-wrap', 'send-byte-info', 'send-kbd-hint']) {
+  for (const id of ['send-enc-seg', 'send-preset-wrap', 'send-loop-wrap', 'send-byte-info']) {
     if ($(id)) $(id).hidden = mode !== 'single';
   }
   stopSingleLoop(); emit('sendMode', mode); refresh();
@@ -247,6 +269,10 @@ export function fillSendbar(p) {
   $('send-data').value = p.data; refresh(); $('send-data').focus();
 }
 export function initSendbar() {
+  let storedFold = false;
+  try { storedFold = localStorage.getItem(FOLD_KEY) === '1'; } catch { /* storage disabled */ }
+  setComposerFolded(storedFold, false);
+  $('btn-cmp-fold')?.addEventListener('click', () => setComposerFolded(!composerFolded, true));
   for (const [id, key, allowed] of [['send-newline', 'edt.sendNewline', ['', 'crlf', 'lf', 'cr']],
     ['send-checksum', 'edt.sendChecksum', Object.keys(CHECKSUM_LABEL)], ['send-cs-skip', 'edt.sendCsSkip', ['0', '1', '2', '3', '4']]]) {
     const node = $(id); if (!node) continue;

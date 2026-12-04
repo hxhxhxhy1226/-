@@ -5,8 +5,8 @@
 // per-(channel, direction, peer) streaming UTF-8 decoding, automatic boundary wrapping,
 // multi-slice rendering for large bursts, and optional short-gap coalescing (<= 15 ms,
 // <= 4096 B). UDP datagrams are never coalesced and decode independently per datagram.
-import { $, el, svgEl, big, fmtTime, toHex, textView, b64ToBytes, onFrame, option, toast, downloadTextFile } from './util.js';
-import { S, on, channels, channelById, runtime } from './state.js';
+import { $, el, svgEl, big, fmtTime, toHex, textView, b64ToBytes, onFrame, toast, downloadTextFile } from './util.js';
+import { S, on, select, channels, channelById, runtime } from './state.js';
 import { channelName, hostPort, LINE_ERROR_TEXT, UI_ICON_SHAPES } from './labels.js';
 
 const VIEW_ROWS = 2000;          // limits.viewRows
@@ -32,6 +32,7 @@ let wrapLines = true;   // automatic boundary line wrapping (default ON: zero ho
 let follow = true;      // keep the newest row in view; cleared when the user scrolls up, set again at the bottom
 let view = 'auto';      // RTT log text and other channels' Hex can share the same timeline
 let filter = { channelId: '', direction: '', query: '' };
+let allChannelsMode = false;
 let pendingChannelFilter = null; // channelId selected before SSE project.updated arrives
 let list = null;
 // channelId -> Map<`${direction}\0${peerId}`, { decoder: TextDecoder, lastRow: object|null }>
@@ -364,60 +365,67 @@ function syncDirectionControls() {
   }
 }
 
-function ensureChannelOption(sel, id) {
-  if (!sel || !id) return;
-  const opts = sel.options || sel.children || [];
-  for (let i = 0; i < opts.length; i++) {
-    if (opts[i].value === id) return;
-  }
-  sel.replaceChildren(option('', '全部通道'), ...channels().map((c) => option(c.id, channelName(c))));
+export function getTerminalFilter() {
+  return { ...filter, allChannels: allChannelsMode };
+}
+
+function syncChannelFilterControl() {
+  const btn = $('btn-all-channels');
+  if (!btn) return;
+  const multi = channels().length > 1;
+  btn.hidden = !multi;
+  btn.setAttribute('aria-pressed', String(allChannelsMode && filter.channelId === ''));
 }
 
 function selectChannelFilter(id) {
+  allChannelsMode = false;
   if (!id) {
     pendingChannelFilter = null;
-    const sel = $('filter-channel');
-    if (sel) sel.value = '';
     if (filter.channelId !== '') { filter.channelId = ''; rebuild(); }
+    syncChannelFilterControl();
     return;
   }
   if (!channelById(id)) {
     pendingChannelFilter = id;
+    syncChannelFilterControl();
     return;
   }
   pendingChannelFilter = null;
-  const sel = $('filter-channel');
-  ensureChannelOption(sel, id);
-  if (sel) sel.value = id;
   if (filter.channelId !== id) {
     filter.channelId = id;
     rebuild();
   }
+  syncChannelFilterControl();
 }
 
 function updateChannelFilter() {
-  const sel = $('filter-channel');
-  const wanted = pendingChannelFilter && channelById(pendingChannelFilter)
-    ? pendingChannelFilter
-    : (channelById(filter.channelId) ? filter.channelId : '');
-  if (wanted && wanted === pendingChannelFilter) pendingChannelFilter = null;
-  sel.replaceChildren(option('', '全部通道'), ...channels().map((c) => option(c.id, channelName(c))));
-  sel.value = wanted;
-  if (sel.value !== filter.channelId) { filter.channelId = sel.value; rebuild(); }
+  const multi = channels().length > 1;
+  if (!multi) allChannelsMode = false;
+  let wanted = '';
+  if (allChannelsMode && multi) wanted = '';
+  else if (pendingChannelFilter && channelById(pendingChannelFilter)) {
+    wanted = pendingChannelFilter;
+    pendingChannelFilter = null;
+  } else if (filter.channelId && channelById(filter.channelId)) wanted = filter.channelId;
+  else if (S.selectedChannelId && channelById(S.selectedChannelId)) wanted = S.selectedChannelId;
+  if (wanted !== filter.channelId) { filter.channelId = wanted; rebuild(); }
+  syncChannelFilterControl();
 }
 
 // Used by 数据分析 to apply a saved filter ({direction: rx|tx|both, channelId?}).
 export function applyTerminalFilter(f) {
   pendingChannelFilter = null;
-  filter = {
-    channelId: f.channelId && channelById(f.channelId) ? f.channelId : '',
-    direction: f.direction === 'rx' || f.direction === 'tx' ? f.direction : '',
-    query: filter.query,
-  };
-  const sel = $('filter-channel');
-  ensureChannelOption(sel, filter.channelId);
-  if (sel) sel.value = filter.channelId;
+  if (f.channelId && channelById(f.channelId)) {
+    allChannelsMode = false;
+    filter.channelId = f.channelId;
+    select(f.channelId);
+  } else {
+    allChannelsMode = channels().length > 1;
+    filter.channelId = '';
+  }
+  filter.direction = f.direction === 'rx' || f.direction === 'tx' ? f.direction : '';
   syncDirectionControls();
+  syncChannelFilterControl();
   rebuild();
 }
 
@@ -430,9 +438,13 @@ export function initTerminal() {
   // The notes above the list, the drawer and window resizes change the list height without a
   // scroll event; re-pin so that following does not silently stop.
   new ResizeObserver(() => { if (follow && !paused) list.scrollTop = list.scrollHeight; }).observe(list);
-  $('filter-channel').addEventListener('change', (e) => {
+  $('btn-all-channels')?.addEventListener('click', () => {
+    allChannelsMode = !allChannelsMode;
     pendingChannelFilter = null;
-    filter.channelId = e.target.value;
+    filter.channelId = allChannelsMode
+      ? ''
+      : (S.selectedChannelId && channelById(S.selectedChannelId) ? S.selectedChannelId : '');
+    syncChannelFilterControl();
     rebuild();
   });
   const dirSel = $('filter-dir');
@@ -631,7 +643,10 @@ export function initTerminal() {
   on('selection', selectChannelFilter);
   on('channelActivate', selectChannelFilter);
   on('project', (ev) => {
-    if (ev.cause === 'load' || ev.instanceChanged || ev.projectChanged) pendingChannelFilter = null;
+    if (ev.cause === 'load' || ev.instanceChanged || ev.projectChanged) {
+      pendingChannelFilter = null;
+      allChannelsMode = false;
+    }
     if (ev.cause === 'load') sealTail();
     for (const id of [...channelStreams.keys()]) {
       const ch = channelById(id);

@@ -286,7 +286,8 @@ try {
     await waitUntil(async () => (await runtimeOf(clientId)).counters.rxBytes === '5', 'TCP client RX missing');
     await sleep(30); // exceed 15 ms coalescing window before next frame
     const splitCn = Buffer.from('中文分片测试', 'utf8');
-    await page.locator('#filter-channel').selectOption(clientId);
+    assert.equal(await page.locator('#filter-channel').count(), 0, 'redundant top channel dropdown must be removed');
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), clientId);
     await page.locator('input[name="term-view"][value="text"]').check();
     rawClientPeer.write(splitCn.subarray(0, 2)); // partial 3-byte UTF-8
     await waitUntil(async () => (await runtimeOf(clientId)).counters.rxBytes === '7', 'TCP split part 1 missing');
@@ -294,7 +295,8 @@ try {
     await page.locator('#msglist .row.rx .bytes').filter({ hasText: '中文分片测试' }).waitFor();
     assert.ok(!(await page.locator('#msglist .row.rx').last().innerText()).includes('\uFFFD'));
     await page.locator('input[name="term-view"][value="auto"]').check();
-    await page.locator('#filter-channel').selectOption('');
+    await page.locator('#btn-all-channels').click();
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), '');
     return { sentUtf8Hex: bytes.toString('hex').toUpperCase(), addedNewlineBytes: 0, receivedHex: '00 FF 41 0D 0A', splitUtf8OnTcp: '中文分片测试' };
   });
 
@@ -343,7 +345,7 @@ try {
     const [peer] = await acceptedRtt;
     const read = collect(peer);
     assert.equal((await runtimeOf(rttId)).endpoint.remotePort, rttPort);
-    assert.equal(await page.locator('#filter-channel').inputValue(), rttId, 'clicking left channel card must directly switch terminal receive filter');
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), rttId, 'clicking left channel card must directly switch terminal receive filter');
     assert.ok(await page.locator('input[name="term-view"][value="auto"]').isChecked());
     // Wait for the first receive at the UI before delivering the rest of 温, so
     // the TCP stack cannot coalesce this particular UTF-8 boundary into one event.
@@ -370,7 +372,8 @@ try {
     await page.locator('input[name="term-view"][value="hex"]').check();
     await page.locator('#msglist .row.tx .bytes').filter({ hasText: '00 FF 41 0D 0A' }).waitFor();
     await page.locator('input[name="term-view"][value="auto"]').check();
-    await page.locator('#filter-channel').selectOption('');
+    await page.locator('#btn-all-channels').click();
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), '');
     peer.end();
     await waitUntil(async () => (await runtimeOf(rttId)).state === 'stopped', 'RTT bridge EOF did not close');
     assert.equal((await runtimeOf(rttId)).stateReason.code, 'connection_closed');
@@ -407,9 +410,9 @@ try {
     await page.locator('#send-btn').click();
     await waitBytes(read2, Buffer.concat([Buffer.from('help\r\n', 'utf8'), Buffer.from([0, 255, 65])]));
     // Clicking left channel card when filter was set to "全部通道" directly switches back to RTT receive view
-    assert.equal(await page.locator('#filter-channel').inputValue(), '');
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), '');
     await selectChannel('主控板 RTT');
-    assert.equal(await page.locator('#filter-channel').inputValue(), rttId);
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), rttId);
     for (const line of [
       'I/SYS system initialized\r\n',
       'D/PLATFORM app_system heartbeat\r\n',
@@ -577,9 +580,10 @@ try {
     await page.waitForFunction(() => document.querySelector('#an-filters').textContent.includes('RTT 接收日志'));
     await page.locator('#an-filters button', { hasText: '应用到终端' }).click();
     await page.locator('#view-terminal').waitFor({ state: 'visible' });
-    assert.equal(await page.locator('#filter-channel').inputValue(), rttId);
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), rttId);
     assert.equal(await page.locator('input[name="filter-dir"][value="rx"]').isChecked(), true);
-    await page.locator('#filter-channel').selectOption('');
+    await page.locator('#btn-all-channels').click();
+    assert.equal(await page.evaluate(async () => (await import('/terminal.js')).getTerminalFilter().channelId), '');
     await page.locator('input[name="filter-dir"][value=""]').check();
     await showView('settings');
     await page.locator('#pr-name').fill('RTT 心跳');
@@ -677,6 +681,24 @@ try {
       assert.deepEqual(rxBuf.subarray(0, expected.length), expected);
     };
 
+    // 0. Verify compact composer & collapsible toggle measurably expands #msglist viewport
+    const beforeFold = await page.evaluate(() => ({
+      composerH: document.getElementById('composer').getBoundingClientRect().height,
+      msglistH: document.getElementById('msglist').clientHeight,
+    }));
+    assert.ok(beforeFold.composerH <= 145, `expected compact single-send composer <= 145 px, got ${beforeFold.composerH}`);
+    await page.locator('#btn-cmp-fold').click();
+    const afterFold = await page.evaluate(() => ({
+      composerH: document.getElementById('composer').getBoundingClientRect().height,
+      msglistH: document.getElementById('msglist').clientHeight,
+      folded: document.getElementById('composer').classList.contains('folded'),
+    }));
+    assert.equal(afterFold.folded, true);
+    assert.ok(afterFold.composerH <= 56, `expected folded composer <= 56 px, got ${afterFold.composerH}`);
+    assert.ok(afterFold.msglistH >= beforeFold.msglistH + 55, `folding must expand #msglist (${beforeFold.msglistH} -> ${afterFold.msglistH})`);
+    await page.locator('#btn-cmp-fold').click();
+    assert.equal(await page.evaluate(() => document.getElementById('composer').classList.contains('folded')), false);
+
     // 1. Full-mode newline (Hex + CRLF) + Sum8 (skip 2B) + empty input rule
     await page.locator('input[name="send-enc"][value="hex"]').check();
     assert.equal(await page.locator('#send-newline').isDisabled(), false, '#send-newline must be enabled in Hex mode');
@@ -719,6 +741,8 @@ try {
     await page.waitForFunction(() => document.querySelector('#ms-page').textContent.includes('1 / 2'));
     await page.locator('#ms-sync').click();
     await page.waitForFunction(() => document.querySelector('#ms-note').textContent.includes('已同步'));
+    const multiH = await page.evaluate(() => document.getElementById('composer').getBoundingClientRect().height);
+    assert.ok(multiH <= 290, `expected compact multi-send composer <= 290 px, got ${multiH}`);
     await page.screenshot({ path: path.join(output, 'multisend-light.png') });
 
     // 2b. Numeric shortcuts (main digit, blocked non-digit End, Alt+digit while input focused)

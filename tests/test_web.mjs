@@ -139,12 +139,12 @@ const moduleUrl = (name) => new URL(`../web/${name}.js`, import.meta.url);
 const util = await import(moduleUrl('util'));
 const { S, select, emit, applyEvent, tickThroughput, channelErrors, channelFrameRate } = await import(moduleUrl('state'));
 const { useSession } = await import(moduleUrl('api'));
-const { fillSendbar, initSendbar } = await import(moduleUrl('sendbar'));
+const { fillSendbar, initSendbar, switchSendMode } = await import(moduleUrl('sendbar'));
 const { initModbus } = await import(moduleUrl('modbus'));
 const { initDialogs } = await import(moduleUrl('dialogs'));
 const { initChannelDialog, openChannelDialog } = await import(moduleUrl('channel-dialog'));
 const { initChannels } = await import(moduleUrl('channels'));
-const { initTerminal, applyTerminalFilter, classifyRttLogLine } = await import(moduleUrl('terminal'));
+const { initTerminal, applyTerminalFilter, classifyRttLogLine, getTerminalFilter } = await import(moduleUrl('terminal'));
 const { initAnalysis } = await import(moduleUrl('analysis'));
 const checksum = await import(moduleUrl('checksum'));
 const multisend = await import(moduleUrl('multisend'));
@@ -392,7 +392,9 @@ await test('RTT, serial, TCP & UDP terminal: fragmented UTF-8, 1B+14B coalescing
 
   try {
     initTerminal();
-    assert.equal(get('filter-channel').value, 'a', 'terminal initially follows selected channel');
+    assert.equal(get('filter-channel'), undefined, 'redundant top channel dropdown must be removed');
+    assert.ok(get('btn-all-channels'), 'all-channels toggle button must exist');
+    assert.equal(getTerminalFilter().channelId, 'a', 'terminal initially follows selected channel');
     applyTerminalFilter({ direction: 'both', channelId: '' });
     // 1. Existing RTT cross-chunk UTF-8, Hex view, search, gap & EOF behavior
     const encoded = util.utf8('接收\r\n第二行\t\x00');
@@ -1065,7 +1067,7 @@ await test('v0.8.0 clicking left channel card switches terminal receive view dir
     // 1. Clicking COM12 on the left directly switches terminal receive view to COM12
     await cardOf(serCh.id).fire('click');
     assert.equal(S.selectedChannelId, serCh.id);
-    assert.equal(get('filter-channel').value, serCh.id);
+    assert.equal(getTerminalFilter().channelId, serCh.id);
     const serRows = get('msglist').children.filter((r) => r.classList.contains('rx'));
     assert.equal(serRows.length, 1);
     assert.equal(serRows[0].querySelector('.bytes').textContent, toHexForTest('SERIAL_RX_PAYLOAD'));
@@ -1076,7 +1078,7 @@ await test('v0.8.0 clicking left channel card switches terminal receive view dir
     // 2. Clicking jlink on the left directly switches terminal receive view to jlink (no second click at top)
     await cardOf(rttCh.id).fire('click');
     assert.equal(S.selectedChannelId, rttCh.id);
-    assert.equal(get('filter-channel').value, rttCh.id);
+    assert.equal(getTerminalFilter().channelId, rttCh.id);
     const rttRows = get('msglist').children.filter((r) => r.classList.contains('rx'));
     assert.equal(rttRows.length, 5);
     assert.equal(rttRows[0].querySelector('.bytes').classList.contains('rtt-info'), true);
@@ -1085,12 +1087,14 @@ await test('v0.8.0 clicking left channel card switches terminal receive view dir
     assert.equal(rttRows[3].querySelector('.bytes').classList.contains('rtt-error'), true);
     assert.equal(rttRows[4].querySelector('.bytes').classList.contains('rtt-other'), true);
 
-    // 3. Even if user manually selects "全部通道" at top, clicking the ALREADY-selected jlink card on left switches back to jlink
-    get('filter-channel').value = '';
-    await get('filter-channel').fire('change');
+    // 3. Toggling #btn-all-channels shows mixed logs; clicking the ALREADY-selected jlink card on left switches back to jlink
+    await get('btn-all-channels').fire('click');
+    assert.equal(get('btn-all-channels').getAttribute('aria-pressed'), 'true');
+    assert.equal(getTerminalFilter().channelId, '');
     assert.equal(get('msglist').children.filter((r) => r.classList.contains('rx')).length, 6);
     await cardOf(rttCh.id).fire('click');
-    assert.equal(get('filter-channel').value, rttCh.id);
+    assert.equal(get('btn-all-channels').getAttribute('aria-pressed'), 'false');
+    assert.equal(getTerminalFilter().channelId, rttCh.id);
     assert.equal(get('msglist').children.filter((r) => r.classList.contains('rx')).length, 5);
 
     // 4. Multi-line burst within a single RTT chunk renders per-line level spans; Hex mode strips RTT color classes
@@ -1132,4 +1136,27 @@ await test('v0.8.0 clicking left channel card switches terminal receive view dir
   function toHexForTest(str) {
     return util.toHex(util.utf8(str));
   }
+});
+
+await test('v0.8.1 composer fold toggle collapses sendbar and auto-expands on mode switch or preset fill', async () => {
+  const cmp = get('composer');
+  const foldBtn = get('btn-cmp-fold');
+  assert.ok(cmp && foldBtn);
+  assert.equal(cmp.classList.contains('folded'), false);
+  assert.equal(foldBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(get('btn-cmp-fold-text').textContent, '收起');
+
+  await foldBtn.fire('click');
+  assert.equal(cmp.classList.contains('folded'), true);
+  assert.equal(foldBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(get('btn-cmp-fold-text').textContent, '展开');
+
+  switchSendMode('multi');
+  assert.equal(cmp.classList.contains('folded'), false, 'switching send mode must auto-expand folded composer');
+  assert.equal(get('btn-cmp-fold-text').textContent, '收起');
+
+  await foldBtn.fire('click');
+  assert.equal(cmp.classList.contains('folded'), true);
+  fillSendbar({ encoding: 'text', data: 'AT' });
+  assert.equal(cmp.classList.contains('folded'), false, 'filling preset must auto-expand folded composer');
 });

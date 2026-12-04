@@ -78,7 +78,7 @@
   <section class="picker channel-bar sub" aria-labelledby="picker-title">
     <div class="sub-hd">
       <div class="sub-brand-title">LinkScope</div>
-      <p>嵌入式调试助手 · <span id="side-version">v0.8.0</span></p>
+      <p>嵌入式调试助手 · <span id="side-version">v0.8.1</span></p>
     </div>
     <div class="picker-head sub-sec">
       <h2 id="picker-title">通道</h2>
@@ -190,7 +190,7 @@
           <b id="term-id-name"></b>
           <span id="term-id-pill" class="pill mono"></span>
         </div>
-        <label class="fld-inline"><span class="fld-tag sr-only">通道</span><select id="filter-channel" class="compact-sel" aria-label="按通道筛选"><option value="">全部通道</option></select></label>
+        <button type="button" id="btn-all-channels" class="small pill-toggle" aria-pressed="false" hidden title="混排显示全部通道日志；点击左侧任意通道即可切回单通道视图">全部通道</button>
         <label id="peer-wrap" class="fld-inline" hidden>对端 <select id="peer-select" class="compact-sel"><option value="">无客户端</option></select></label>
         <fieldset class="seg seg-pill mseg" id="filter-dir-seg">
           <legend class="sr-only">按方向筛选</legend>
@@ -235,7 +235,7 @@
     </div>
 
     <!-- 发送区 Composer -->
-    <section class="composer sendbar" aria-labelledby="h-send">
+    <section id="composer" class="composer sendbar" aria-labelledby="h-send">
       <h3 id="h-send" class="sr-only">发送</h3>
       <div class="cmp-top">
         <fieldset class="seg seg-pill mseg"><legend class="sr-only">发送面板</legend>
@@ -243,23 +243,31 @@
           <label><input type="radio" name="send-mode" value="multi"><span>多条发送</span></label>
           <label><input type="radio" name="send-mode" value="file"><span>文件发送</span></label>
         </fieldset>
-        <span class="hint">只发往当前选中通道 / 对端</span>
-      </div>
-      <div class="cmp-top send-opts" id="cmp-single-tools">
-        <fieldset class="seg seg-pill mseg" id="send-enc-seg">
-          <legend class="sr-only">发送编码</legend>
-          <label><input type="radio" name="send-enc" value="hex" checked><span>Hex</span></label>
-          <label><input type="radio" name="send-enc" value="text"><span>文本</span></label>
-          <label><input type="radio" name="send-enc" value="base64"><span>Base64</span></label>
-        </fieldset>
-        <label class="fld-inline"><span class="sr-only">换行</span><select id="send-newline" class="compact-sel" aria-label="换行符"><option value="">无换行</option><option value="crlf">CRLF \r\n</option><option value="lf">LF \n</option><option value="cr">CR \r</option></select></label>
-        <label class="fld-inline">校验 <select id="send-checksum" class="compact-sel" aria-label="追加校验算法"><option value="">无校验</option><option value="sum8">Sum8 累加和</option><option value="xor8">XOR8 异或</option><option value="crc16_modbus">CRC16-Modbus</option><option value="crc16_ccitt">CRC16-CCITT-FALSE</option></select></label>
-        <label class="fld-inline" id="send-cs-skip-wrap" hidden>跳过 <select id="send-cs-skip" class="compact-sel" aria-label="校验跳过帧头字节"><option value="0">从第1字节起(0B)</option><option value="1">跳过 1B</option><option value="2">跳过 2B (如 AA 55)</option><option value="3">跳过 3B</option><option value="4">跳过 4B</option></select></label>
-        <label class="fld-inline" id="send-preset-wrap"><span class="sr-only">预设</span><select id="send-preset" class="compact-sel" aria-label="发送预设"><option value="">发送预设</option></select></label>
+        <div id="cmp-single-tools" class="cmp-inline-tools">
+          <fieldset class="seg seg-pill mseg" id="send-enc-seg">
+            <legend class="sr-only">发送编码</legend>
+            <label><input type="radio" name="send-enc" value="hex" checked><span>Hex</span></label>
+            <label><input type="radio" name="send-enc" value="text"><span>文本</span></label>
+            <label><input type="radio" name="send-enc" value="base64"><span>Base64</span></label>
+          </fieldset>
+          <label class="fld-inline"><span class="sr-only">换行</span><select id="send-newline" class="compact-sel" aria-label="换行符"><option value="">无换行</option><option value="crlf">CRLF \r\n</option><option value="lf">LF \n</option><option value="cr">CR \r</option></select></label>
+          <label class="fld-inline">校验 <select id="send-checksum" class="compact-sel" aria-label="追加校验算法"><option value="">无校验</option><option value="sum8">Sum8 累加和</option><option value="xor8">XOR8 异或</option><option value="crc16_modbus">CRC16-Modbus</option><option value="crc16_ccitt">CRC16-CCITT-FALSE</option></select></label>
+          <label class="fld-inline" id="send-cs-skip-wrap" hidden>跳过 <select id="send-cs-skip" class="compact-sel" aria-label="校验跳过帧头字节"><option value="0">从第1字节起(0B)</option><option value="1">跳过 1B</option><option value="2">跳过 2B (如 AA 55)</option><option value="3">跳过 3B</option><option value="4">跳过 4B</option></select></label>
+          <label class="fld-inline" id="send-preset-wrap"><span class="sr-only">预设</span><select id="send-preset" class="compact-sel" aria-label="发送预设"><option value="">发送预设</option></select></label>
+          <span id="send-loop-wrap" class="send-loop-inline" title="完结后按间隔循环；修改内容或切换目标会停止，不重试失败写入">
+            <label class="fld-inline"><input type="checkbox" id="send-loop-chk">循环</label>
+            <input id="send-loop-ms" type="number" min="10" max="3600000" value="1000" class="short-number mono" aria-label="循环间隔毫秒">
+            <span class="hint">ms</span>
+          </span>
+        </div>
         <span class="spacer"></span>
-        <span id="send-byte-info" class="byte-info mono">0 字节</span>
-        <span class="kbd-hint" id="send-kbd-hint" aria-hidden="true"><kbd>Ctrl+Enter</kbd> 发送 · <kbd>Alt+↑/↓</kbd> 历史</span>
+        <span id="send-byte-info" class="byte-info mono" title="Ctrl+Enter 发送 · Alt+↑/↓ 翻阅发送历史 · 只发往当前选中通道 / 对端">0 字节</span>
+        <button type="button" id="btn-cmp-fold" class="small pill-toggle cmp-fold-btn" aria-expanded="true" title="收起发送区以增大数据显示空间">
+          <svg class="svg-ico" aria-hidden="true" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+          <span id="btn-cmp-fold-text">收起</span>
+        </button>
       </div>
+      <div id="cmp-body" class="cmp-body">
       <div id="cmp-pane-single">
       <div class="cmp-main send-row">
         <label class="sr-only" for="send-data">发送内容</label>
@@ -269,10 +277,9 @@
           <span>发送</span>
         </button>
       </div>
-      <div class="send-loop-tools"><label class="fld-inline"><input type="checkbox" id="send-loop-chk">循环发送</label><label class="fld-inline">完结后间隔 <input id="send-loop-ms" type="number" min="10" max="3600000" value="1000" class="short-number">ms</label><span class="hint">修改内容 / 切换目标会停止，不重试失败写入</span></div>
       </div>
       <div id="cmp-pane-multi" hidden>
-        <div class="ms-toolbar">
+        <div class="ms-toolbar" title="换行与校验使用顶部选项；选“无”时不追加。自动任务进行中请先停止再手动发送。">
           <label class="fld-inline"><input id="ms-hex" type="checkbox" checked>16进制发送</label>
           <label class="fld-inline"><input id="ms-newline" type="checkbox">发送新行</label>
           <label class="fld-inline"><input id="ms-checksum" type="checkbox">自动校验</label>
@@ -284,23 +291,22 @@
           <button id="ms-stop" type="button" class="small btn-red" disabled>停止</button>
         </div>
         <div id="ms-slots" class="ms-slots"></div>
-        <div class="ms-toolbar ms-footbar">
-          <button id="ms-first" type="button" class="small btn-plain">首页</button>
-          <button id="ms-prev" type="button" class="small btn-plain">上一页</button>
+        <div class="ms-toolbar ms-footbar" title="未同步草稿请先同步或导出，刷新页面不会保留草稿。">
+          <button id="ms-first" type="button" class="small btn-plain" title="首页" aria-label="首页">首页</button>
+          <button id="ms-prev" type="button" class="small btn-plain" title="上一页" aria-label="上一页">‹</button>
           <span id="ms-page" class="ms-page-badge mono">第 1 / 1 页</span>
-          <button id="ms-next" type="button" class="small btn-plain">下一页</button>
-          <button id="ms-last" type="button" class="small btn-plain">尾页</button>
-          <button id="ms-add" type="button" class="small btn-plain">添加页</button>
-          <button id="ms-remove" type="button" class="small btn-plain">移除此页</button>
-          <label class="fld-inline">页码 <input id="ms-jump" type="number" min="1" max="20" class="short-number" value="1"></label>
-          <button id="ms-go" type="button" class="small btn-plain">跳转</button>
+          <button id="ms-next" type="button" class="small btn-plain" title="下一页" aria-label="下一页">›</button>
+          <button id="ms-last" type="button" class="small btn-plain" title="尾页" aria-label="尾页">尾页</button>
+          <button id="ms-add" type="button" class="small btn-plain" title="添加页" aria-label="添加页">+页</button>
+          <button id="ms-remove" type="button" class="small btn-plain" title="移除此页" aria-label="移除此页">-页</button>
+          <label class="fld-inline"><span class="sr-only">页码</span><input id="ms-jump" type="number" min="1" max="20" class="short-number" value="1" aria-label="页码"></label>
+          <button id="ms-go" type="button" class="small btn-plain" title="跳转到指定页" aria-label="跳转">跳</button>
           <span class="spacer"></span>
-          <button id="ms-import-btn" type="button" class="small btn-plain">导入条目 (.json)</button>
+          <button id="ms-import-btn" type="button" class="small btn-plain" title="导入条目 (.json)" aria-label="导入条目 (.json)">导入</button>
           <input id="ms-import" type="file" accept=".json,application/json" hidden>
-          <button id="ms-export" type="button" class="small btn-plain">导出条目 (.json)</button>
-          <button id="ms-sync" type="button" class="small btn-plain">立即同步</button>
+          <button id="ms-export" type="button" class="small btn-plain" title="导出条目 (.json)" aria-label="导出条目 (.json)">导出</button>
+          <button id="ms-sync" type="button" class="small btn-plain" title="立即同步到工程" aria-label="立即同步">同步</button>
         </div>
-        <p class="hint">换行与校验使用顶部选项；选“无”时不追加。自动任务进行中请先停止再手动发送。未同步草稿请先同步或导出，刷新页面不会保留草稿。</p>
         <p id="ms-note" class="result-line" aria-live="polite"></p>
         <button type="button" id="ms-use-project" class="small btn-plain" hidden>使用工程条目（放弃草稿）</button>
       </div>
@@ -309,16 +315,16 @@
           <label class="fld-inline">文件 <input type="file" id="fs-file" aria-label="选择待发送文件"></label>
           <label class="fld-inline">包长 <select id="fs-size" class="compact-sel"><option>64</option><option>128</option><option>256</option><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select>B</label>
           <label class="fld-inline">包间隔 <input id="fs-delay" type="number" min="0" max="5000" value="10" class="short-number">ms</label>
-          <button type="button" id="fs-start" class="primary small">开始发送</button><button type="button" id="fs-stop" class="small btn-red" disabled>停止</button>
+          <button type="button" id="fs-start" class="primary small">开始发送</button><button type="button" id="fs-stop" class="small btn-red" disabled title="停止只阻止后续分包；当前已提交包仍可能写出">停止</button>
         </div>
         <progress id="fs-progress" max="1" value="0" aria-label="已确认写入进度"></progress>
-        <p id="fs-note" class="result-line" aria-live="polite">支持不超过 16 MiB 的文件，按原始字节发送；不追加校验或换行。</p>
-        <p class="hint">停止只阻止后续分包；当前已提交包仍可能写出。文件传输协议与设备应答需自行约定。</p>
+        <p id="fs-note" class="result-line" aria-live="polite" title="停止只阻止后续分包；当前已提交包仍可能写出。文件传输协议与设备应答需自行约定。">支持不超过 16 MiB 的文件，按原始字节发送；不追加校验或换行。</p>
       </div>
       <div class="send-foot">
         <p id="send-preview" class="preview mono"></p>
         <p id="send-reason" class="reason-line" hidden></p>
         <p id="send-result" class="result-line" aria-live="polite"></p>
+      </div>
       </div>
     </section>
   </section>
